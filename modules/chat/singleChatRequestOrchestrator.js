@@ -1,10 +1,11 @@
 import { assembleRequestMessages, buildModelConfig } from './chatContextPipeline.js';
+import { formatTopicRef, isClientContextContinuityEnabled } from './contextContinuityClient.js';
 export {
     attachTimestampMetadata, expandWorkspacePlaceholdersInPrompt, describeLiveReference,
     buildDefaultMessageContent, buildModelConfig, normalizeContentParts, updateFirstTextPart,
 } from './chatContextPipeline.js';
 
-export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine = null } = {}) {
+export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine = null, contextContinuityCoordinator = null } = {}) {
     if (!electronAPI) throw new Error('SingleChatRequestOrchestrator requires electronAPI');
     async function buildRequest(options) {
         const { settings, agentConfig, history, messageId, context, modelConfigOverrides = {} } = options;
@@ -14,6 +15,19 @@ export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine 
         const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
             ...options, electronAPI, tavernEngine, history,
         });
+        const coordinator = options.contextContinuityCoordinator ?? contextContinuityCoordinator;
+        let cceEnvelope = null;
+        if (coordinator && isClientContextContinuityEnabled(settings) && !context.isGroupMessage) {
+            const topicRef = formatTopicRef(context.agentId, context.topicId);
+            if (topicRef) {
+                cceEnvelope = coordinator.buildEnvelope({
+                    topicRef,
+                    branchRef: context.branchRef || 'main',
+                    turnRef: messageId,
+                    messages: messagesForVCP,
+                });
+            }
+        }
         return {
             messages: messagesForVCP,
             modelConfig: buildModelConfig(agentConfig, modelConfigOverrides),
@@ -23,6 +37,7 @@ export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine 
                 agentName: agentConfig.name || context.agentName || context.agentId,
                 isGroupMessage: false,
                 ...(hostedNativeFc ? { hostedNativeFc } : {}),
+                ...(cceEnvelope ? { cceEnvelope } : {}),
             },
         };
     }

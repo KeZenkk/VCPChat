@@ -284,7 +284,7 @@ function hashSentMessage(message) {
     return `sha256:${crypto.createHash('sha256').update(extractTextForHash(message.content), 'utf8').digest('hex')}`;
 }
 
-function buildVcpChatExtensionsFromMessages(messages, context = null, requestId = null) {
+function buildVcpChatExtensionsFromMessages(messages, context = null, requestId = null, options = null) {
     const messageTimestampBindings = [];
     messages.forEach((message, index) => {
         const meta = message && message.__vcpchatTimestampMeta;
@@ -303,7 +303,10 @@ function buildVcpChatExtensionsFromMessages(messages, context = null, requestId 
     });
 
     const requestContext = buildRequestContext(context, requestId);
-    if (messageTimestampBindings.length === 0 && !requestContext) {
+    const contextContinuityEnvelope = options?.contextContinuityEnvelope && typeof options.contextContinuityEnvelope === 'object'
+        ? options.contextContinuityEnvelope
+        : null;
+    if (messageTimestampBindings.length === 0 && !requestContext && !contextContinuityEnvelope) {
         return null;
     }
 
@@ -311,8 +314,34 @@ function buildVcpChatExtensionsFromMessages(messages, context = null, requestId 
         schemaVersion: 1,
         messageMetadataMode: 'hash_only',
         ...(messageTimestampBindings.length > 0 ? { messageTimestampBindings } : {}),
-        ...(requestContext ? { requestContext } : {})
+        ...(requestContext ? { requestContext } : {}),
+        ...(contextContinuityEnvelope ? { contextContinuity: contextContinuityEnvelope } : {})
     };
+}
+
+function parseCceCandidateHeader(rawHeader) {
+    if (typeof rawHeader !== 'string' || !rawHeader.trim() || rawHeader.length > 2048) return null;
+    try {
+        const parsed = JSON.parse(rawHeader);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const candidateRef = typeof parsed.candidateRef === 'string' ? parsed.candidateRef.trim() : '';
+        if (!candidateRef || candidateRef.length > 128) return null;
+        const turnRef = typeof parsed.turnRef === 'string' ? parsed.turnRef.trim() : '';
+        const baseRevision = Number.isSafeInteger(parsed.baseRevision) && parsed.baseRevision >= 0
+            ? parsed.baseRevision
+            : undefined;
+        const expiresAt = typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
+            ? parsed.expiresAt
+            : undefined;
+        return {
+            candidateRef,
+            ...(turnRef ? { turnRef } : {}),
+            ...(baseRevision !== undefined ? { baseRevision } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+        };
+    } catch {
+        return null;
+    }
 }
 
 function buildRequestContext(context, requestId) {
@@ -1778,7 +1807,9 @@ function initialize(mainWindow, context) {
             console.log('模型配置:', modelConfig);
             if (context) console.log('上下文:', context);
 
-            const vcpchatExtensions = buildVcpChatExtensionsFromMessages(messages, context, messageId);
+            const vcpchatExtensions = buildVcpChatExtensionsFromMessages(messages, context, messageId, {
+                ...(context?.cceEnvelope ? { contextContinuityEnvelope: context.cceEnvelope } : {}),
+            });
             messages = stripInternalMessageMetadata(messages);
 
             // 🔧 在发送前验证请求体
@@ -1858,7 +1889,9 @@ function initialize(mainWindow, context) {
                 const failure = await readChatHttpError(response);
                 console.error('[Main - sendToVCP]', failure.error);
                 trajectoryCall.finish({ error: { name: 'HTTPError', message: failure.error } });
-                if (modelConfig.stream === true) {
+                const cceCandidate = parseCceCandidateHeader(response.headers?.get?.('x-vcp-cce-candidate'));
+
+            if (modelConfig.stream === true) {
                     sendStreamPayload({ type: 'error', ...failure, messageId, context });
                     return { streamError: true, ...failure };
                 }
@@ -1902,7 +1935,7 @@ function initialize(mainWindow, context) {
                                     if (jsonData === '[DONE]') {
                                         console.log(`VCP流明确[DONE] for messageId: ${messageId}`);
                                         trajectoryCall.finish();
-                                        const donePayload = { type: 'end', messageId: messageId, context, ...(firstUsage ? { usage: firstUsage } : {}) };
+                                        const donePayload = { type: 'end', messageId: messageId, context, ...(firstUsage ? { usage: firstUsage } : {}), ...(cceCandidate ? { cceCandidate } : {}) };
                                         sendStreamPayload(donePayload);
                                         return; // [DONE] 是明确的结束信号，退出函数
                                     }
@@ -1933,7 +1966,7 @@ function initialize(mainWindow, context) {
                                 // 缓冲区已被处理，现在发送最终的 'end' 信号。
                                 console.log(`VCP流结束 for messageId: ${messageId}`);
                                 trajectoryCall.finish();
-                                const endPayload = { type: 'end', messageId: messageId, context, ...(firstUsage ? { usage: firstUsage } : {}) };
+                                const endPayload = { type: 'end', messageId: messageId, context, ...(firstUsage ? { usage: firstUsage } : {}), ...(cceCandidate ? { cceCandidate } : {}) };
                                 sendStreamPayload(endPayload);
                                 break; // 退出 while 循环
                             }
@@ -1981,7 +2014,7 @@ function initialize(mainWindow, context) {
                     console.error(`[Main - sendToVCP] processStream 内部抛出未捕获的错误 for ${messageId}:`, err);
                 });
 
-                return { streamingStarted: true };
+                return { streamingStarted: true, ...(cceCandidate ? { cceCandidate } : {}) };
             } else { // Non-streaming
                 console.log('VCP响应: 非流式处理');
                 const vcpResponse = await response.json();
@@ -1991,7 +2024,7 @@ function initialize(mainWindow, context) {
                 if (!isGroupCall) hostHooks.emit('chat:full-response', messageId, context, vcpResponse);
                 // For non-streaming, wrap the response with the original context
                 // so the renderer knows where to save the history.
-                return { response: vcpResponse, context };
+                return { response: vcpResponse, context, ...(cceCandidate ? { cceCandidate } : {}) };
             }
 
         } catch (error) {
@@ -2293,4 +2326,5 @@ module.exports = {
     initialize,
     getVcpStreamTaskSnapshot,
     getBackgroundChatTransport,
+    buildVcpChatExtensionsFromMessages,
 };

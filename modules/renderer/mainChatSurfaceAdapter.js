@@ -79,6 +79,9 @@ function createStreamCapabilities(root, services, recovery) {
         async onSettled(value) {
             services.onLiveStreamPressure?.({ messageId: value?.messageId, context: value?.context, active: false });
             services.chatManager?.abandonStreamContextCompaction?.(value);
+            if (value?.event?.type === 'failed' || value?.event?.type === 'cancelled') {
+                services.chatManager?.abortStreamContextContinuity?.({ messageId: value?.messageId, context: value?.context });
+            }
             services.notifySendStateChanged?.(value);
             if (value.event?.type !== 'failed') return;
             const context = value.context;
@@ -167,6 +170,18 @@ function createStreamCapabilities(root, services, recovery) {
                 });
             }
             const results = await Promise.allSettled(effects);
+            if (terminal.kind === 'completed') {
+                await services.chatManager?.confirmStreamContextContinuity?.({
+                    messageId,
+                    context: finalizedContext,
+                    finalized,
+                });
+            } else {
+                services.chatManager?.abortStreamContextContinuity?.({
+                    messageId,
+                    context: finalizedContext,
+                });
+            }
             await services.chatManager?.finishStreamContextCompaction?.({ messageId, context: finalizedContext });
             results.forEach(result => {
                 if (result.status === 'rejected') reportError('[MainChatSurfaceAdapter] post-commit side effect failed', result.reason);

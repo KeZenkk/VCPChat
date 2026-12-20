@@ -302,6 +302,7 @@ class SettingsManager extends EventEmitter {
             inputOptimizationModel: '',
             musicLyricsTranslateModel: '',
             desktopWidgetModel: '',
+            enableContextContinuity: true,
             enableContextCompaction: false,
             contextCompactionModel: '',
             contextCompactionFallbackModel: '',

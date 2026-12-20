@@ -1908,6 +1908,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                 const operation = await prepareTopicAdmissionSingleChat({
                     request, api: chatAPI, settings: mainChatSettingsOwner.get(),
                     createRequestTextOptions: chatManager.createRequestTextOptions,
+                    contextContinuityCoordinator: chatManager.getContextContinuityCoordinator?.(),
                     persistAssistant: async (scope, message) => {
                         const result = await chatRepository.persistAssistant(scope, message);
                         if (!result?.success) throw new Error(result?.error || '终稿保存失败');

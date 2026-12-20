@@ -14,6 +14,13 @@ import {
     reconcileAttachmentsOrder,
     seedAndReconcileMessageAttachments,
 } from './renderer/attachmentSortable.js';
+import {
+    buildOutboundAnchors,
+    createBrowserForgetStorage,
+    createClientContextContinuityCoordinator,
+    formatTopicRef,
+    isClientContextContinuityEnabled,
+} from './chat/contextContinuityClient.js';
 
 // 上游接受中止后等它自己收尾的上限；过了仍没有终态就在本地停止，保留已收到的部分
 const INTERRUPT_SETTLE_MS = 3000;
@@ -54,8 +61,77 @@ export const chatManager = (() => {
     const topicSummaryRetryState = new Map();
     let contextCompactionService;
     let compactionFlowlock;
+    let contextContinuityCoordinator = null;
+    let cceHistorySaveUnsubscribe = null;
     const streamCompactionRequests = new Map();
     const streamBoundaryChecks = new Map();
+
+    function getCceTopicRef(context) {
+        if (!context || context.isGroupMessage) return '';
+        return formatTopicRef(context.agentId, context.topicId);
+    }
+
+    function abortStreamContextContinuity({ messageId, context } = {}) {
+        if (!contextContinuityCoordinator) return;
+        const topicRef = getCceTopicRef(context);
+        if (!topicRef) return;
+        contextContinuityCoordinator.abortPendingCandidate({
+            topicRef,
+            branchRef: context?.branchRef || 'main',
+            turnRef: messageId || null,
+        });
+    }
+
+    async function confirmStreamContextContinuity({ messageId, context, finalized = null } = {}) {
+        if (!contextContinuityCoordinator) return null;
+        if (!isClientContextContinuityEnabled(globalSettingsRef?.get?.())) return null;
+        const topicRef = getCceTopicRef(context);
+        if (!topicRef) return null;
+        let committedAnchors = [];
+        try {
+            const history = await getHistory(context.agentId, context.itemType || 'agent', context.topicId);
+            if (Array.isArray(history)) {
+                committedAnchors = buildOutboundAnchors(
+                    history.filter(m => m && m.isThinking !== true),
+                    { topicRef }
+                );
+            }
+        } catch { /* fallback to empty anchors */ }
+        return contextContinuityCoordinator.confirmHistoryPersisted({
+            topicRef,
+            branchRef: context?.branchRef || 'main',
+            turnRef: messageId || null,
+            candidateRef: finalized?.cceCandidate?.candidateRef || null,
+            committedAnchors,
+        });
+    }
+
+    function recordContextContinuityInvalidation({ agentId, topicId, branchRef = 'main', reason = 'history_edit', affectedRefs = [], bumpWindow = false, scope = 'topic' } = {}) {
+        if (!contextContinuityCoordinator) return null;
+        const topicRef = formatTopicRef(agentId, topicId);
+        if (!topicRef) return null;
+        return contextContinuityCoordinator.recordInvalidation({
+            topicRef,
+            branchRef,
+            reason,
+            affectedRefs,
+            bumpWindow,
+            scope,
+        });
+    }
+
+    function addContextContinuityForgetRule({ agentId, topicId, branchRef = 'main', targetRef, kind = 'entry', reason = 'user_forget' } = {}) {
+        if (!contextContinuityCoordinator) return null;
+        const topicRef = formatTopicRef(agentId, topicId);
+        if (!topicRef || !targetRef) return null;
+        return contextContinuityCoordinator.addForgetRule({
+            topicRef,
+            branchRef,
+            targetRef,
+            kind,
+            reason,
+        });
+    }
 
     function releaseFlowlockLease(intent) {
         if (!intent || intent.flowlockLeaseReleased) return;
@@ -835,11 +911,25 @@ export const chatManager = (() => {
         if (!chatRepository) throw new Error('ChatManager requires ChatRepository');
         chatDomRenderer = config.chatDomRenderer || null;
         electronAPI = config.electronAPI;
+        cceHistorySaveUnsubscribe?.();
+        cceHistorySaveUnsubscribe = null;
+        contextContinuityCoordinator = config.contextContinuityCoordinator
+            || createClientContextContinuityCoordinator({ storage: createBrowserForgetStorage() });
         singleChatRequestOrchestrator = config.singleChatRequestOrchestrator
             || createSingleChatRequestOrchestrator({
                 electronAPI,
                 tavernEngine: window.TavernRulesEngine,
+                contextContinuityCoordinator,
             });
+        if (typeof chatRepository.onDidSaveHistory === 'function') {
+            cceHistorySaveUnsubscribe = chatRepository.onDidSaveHistory(({ itemId, itemType, topicId, history }) => {
+                if (itemType === 'group' || !Array.isArray(history)) return;
+                if (!isClientContextContinuityEnabled(globalSettingsRef?.get?.())) return;
+                const topicRef = formatTopicRef(itemId, topicId);
+                if (!topicRef) return;
+                contextContinuityCoordinator?.observeSavedHistory?.({ topicRef, messages: history });
+            });
+        }
         uiHelper = config.uiHelper;
 
         // Modules
@@ -1576,6 +1666,15 @@ export const chatManager = (() => {
         if (abortIfStale()) {
             if (messageRenderer) messageRenderer.removeMessageById('loading_history');
             return;
+        }
+
+        if (Array.isArray(historyResult)) {
+            if (itemType !== 'group' && contextContinuityCoordinator) {
+                const topicRef = formatTopicRef(itemId, topicId);
+                if (topicRef) {
+                    contextContinuityCoordinator.seedHistoryBaseline({ topicRef, messages: historyResult });
+                }
+            }
         }
 
         const resolveTopicUnreadSnapshot = () => {
@@ -2889,6 +2988,7 @@ export const chatManager = (() => {
         };
 
         const cancelPreparedSend = async () => {
+            abortStreamContextContinuity({ messageId: thinkingMessage.id, context: sendContext });
             await removeThinkingFromSource();
             const terminal = { event: { type: 'cancelled', reason: request.signal.reason || 'surface-operation-cancelled' } };
             settleOwnedStreamOperation?.(terminal);
@@ -3010,9 +3110,25 @@ export const chatManager = (() => {
             }
             const vcpResponse = await sending;
 
+            // 记录服务端响应头下发的短期 CCE candidateRef（尚未持久化前绝不确认提交）
+            if (vcpResponse?.cceCandidate?.candidateRef && isClientContextContinuityEnabled(globalSettings)) {
+                const topicRef = getCceTopicRef(context);
+                if (topicRef) {
+                    contextContinuityCoordinator?.noteServerCandidate?.({
+                        topicRef,
+                        branchRef: context?.branchRef || 'main',
+                        candidateRef: vcpResponse.cceCandidate.candidateRef,
+                        turnRef: thinkingMessage.id,
+                        baseRevision: vcpResponse.cceCandidate.baseRevision,
+                        expiresAt: vcpResponse.cceCandidate.expiresAt,
+                    });
+                }
+            }
+
             // 主动停止可使尚未收到首字的 IPC 请求以错误返回；已有取消操作负责
             // 收尾，不把这次本地 Abort 再渲染成服务端失败。
             if (vcpResponse?.streamError && request?.signal?.aborted && ownedStreamTerminal) {
+                abortStreamContextContinuity({ messageId: thinkingMessage.id, context });
                 return Object.freeze({ messageId: thinkingMessage.id, terminal: await ownedStreamTerminal });
             }
 
@@ -3037,6 +3153,7 @@ export const chatManager = (() => {
                 }
 
                 if (response.error) {
+                    abortStreamContextContinuity({ messageId: thinkingMessage.id, context: responseContext });
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: response.error } } } });
                     triggerDesktopNotify({ status: 'failed', context: responseContext, error: response.error, isActiveTopic: Boolean(isForActiveChat) });
@@ -3060,6 +3177,7 @@ export const chatManager = (() => {
                     // Fetch the correct history from the file, update it, and save it back.
                     const historyForSave = await getHistory(responseContext.agentId, responseContext.itemType || 'agent', responseContext.topicId);
                     let persistenceError = null;
+                    let persistedHistorySnapshot = null;
                     if (historyForSave && !historyForSave.error) {
                         // Remove any lingering 'thinking' message and add the new one
                         const finalHistory = historyForSave.filter(msg => msg.id !== thinkingMessage.id);
@@ -3072,6 +3190,7 @@ export const chatManager = (() => {
                         const finalSave = await saveHistory(responseContext.agentId, responseContext.itemType || 'agent', responseContext.topicId, finalHistory);
                         // 和流式一样：没存下来就按保存失败收尾，侧栏辅助对话据此亮「保存失败」并拦住关闭，而不是当作已完成
                         if (finalSave?.success === false || finalSave?.error) persistenceError = finalSave.error || '保存聊天记录失败';
+                        else persistedHistorySnapshot = finalHistory;
 
                         if (isForActiveChat) {
                             // If it's the active chat, also update the UI and in-memory state
@@ -3104,6 +3223,22 @@ export const chatManager = (() => {
                          console.error(`[ChatManager] Failed to get history for background save:`, historyForSave?.error);
                          persistenceError = historyForSave?.error || '读取聊天记录失败';
                     }
+                    if (persistenceError) {
+                        abortStreamContextContinuity({ messageId: thinkingMessage.id, context: responseContext });
+                    } else if (isClientContextContinuityEnabled(globalSettings)) {
+                        const topicRef = getCceTopicRef(responseContext);
+                        if (topicRef) {
+                            contextContinuityCoordinator?.confirmHistoryPersisted?.({
+                                topicRef,
+                                branchRef: responseContext?.branchRef || 'main',
+                                turnRef: thinkingMessage.id,
+                                candidateRef: vcpResponse?.cceCandidate?.candidateRef || null,
+                                committedAnchors: persistedHistorySnapshot
+                                    ? buildOutboundAnchors(persistedHistorySnapshot.filter(m => m && m.isThinking !== true), { topicRef })
+                                    : [],
+                            });
+                        }
+                    }
                     settleOwnedStreamOperation?.({ event: persistenceError
                         ? { type: 'failed', outcome: { persistence: { error: persistenceError } } }
                         : { type: 'completed' } });
@@ -3115,6 +3250,7 @@ export const chatManager = (() => {
                         isActiveTopic: Boolean(isForActiveChat),
                     });
                 } else {
+                    abortStreamContextContinuity({ messageId: thinkingMessage.id, context: responseContext });
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: 'Unknown response format' } } } });
                     triggerDesktopNotify({ status: 'failed', context: responseContext, error: 'VCP 返回了未知格式的响应。', isActiveTopic: Boolean(isForActiveChat) });
@@ -3124,6 +3260,7 @@ export const chatManager = (() => {
                 }
             } else {
                 if (vcpResponse && vcpResponse.streamError) {
+                    abortStreamContextContinuity({ messageId: thinkingMessage.id, context });
                     console.error("Streaming setup failed in main process:", vcpResponse.error);
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: vcpResponse.error } } } });
@@ -3133,6 +3270,7 @@ export const chatManager = (() => {
                     }
                     if (request?.propagateError) throw Object.assign(new Error(String(vcpResponse.error || '流式回复失败')), { shownInChat: true });
                 } else if (vcpResponse && !vcpResponse.streamingStarted && !vcpResponse.streamError) {
+                    abortStreamContextContinuity({ messageId: thinkingMessage.id, context });
                     console.warn("Expected streaming to start, but main process returned non-streaming or error:", vcpResponse);
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: 'Expected streaming to start' } } } });
@@ -3149,6 +3287,7 @@ export const chatManager = (() => {
                 return Object.freeze({ messageId: thinkingMessage.id, terminal });
             }
         } catch (error) {
+            abortStreamContextContinuity({ messageId: thinkingMessage.id, context: sendContext });
             console.error('发送消息或处理VCP响应时出错', error);
             settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error } } } });
             if (error?.name !== 'AbortError' && !request?.signal?.aborted) {
@@ -3595,6 +3734,8 @@ export const chatManager = (() => {
         if (disposed) return;
         disposed = true;
         initialized = false;
+        cceHistorySaveUnsubscribe?.();
+        cceHistorySaveUnsubscribe = null;
         contextCompactionService?.dispose();
         for (const intent of streamCompactionRequests.values()) {
             intent.cancelled = true;
@@ -3656,6 +3797,11 @@ export const chatManager = (() => {
         finishStreamAdmissionRelay,
         finishStreamContextCompaction,
         abandonStreamContextCompaction,
+        confirmStreamContextContinuity,
+        abortStreamContextContinuity,
+        getContextContinuityCoordinator: () => contextContinuityCoordinator,
+        recordContextContinuityInvalidation,
+        addContextContinuityForgetRule,
         sendMessage: handleSendMessage,
         createNewTopicForItem,
         displayNoItemSelected,
