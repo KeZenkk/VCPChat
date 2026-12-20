@@ -25,6 +25,7 @@ export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine 
                     branchRef: context.branchRef || 'main',
                     turnRef: messageId,
                     messages: messagesForVCP,
+                    ragMode: settings.contextContinuityRagMode,
                 });
             }
         }

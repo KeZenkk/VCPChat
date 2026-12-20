@@ -10,6 +10,18 @@
 
 export const CCE_CLIENT_PROTOCOL_VERSION = 2;
 
+const ALLOWED_CLIENT_RAG_MODES = Object.freeze(new Set([
+    'in_place_replay',
+    'tail_ephemeral',
+    'epoch_delta_replay',
+]));
+
+export function normalizeClientRagMode(mode) {
+    if (typeof mode !== 'string') return null;
+    const normalized = mode.trim().toLowerCase();
+    return ALLOWED_CLIENT_RAG_MODES.has(normalized) ? normalized : null;
+}
+
 export function isClientContextContinuityEnabled(settings) {
     return settings?.enableContextContinuity === true;
 }
@@ -409,10 +421,11 @@ export function createClientContextContinuityCoordinator({ storage = null, maxPe
         /**
          * 构造出站请求携带的 vcpchatExtensions.contextContinuity 信封。
          */
-        buildEnvelope({ topicRef, branchRef = 'main', turnRef, messages = [], capabilities = DEFAULT_CCE_CAPABILITIES, consumeTransient = true }) {
+        buildEnvelope({ topicRef, branchRef = 'main', turnRef, messages = [], capabilities = DEFAULT_CCE_CAPABILITIES, ragMode = null, consumeTransient = true }) {
             if (!topicRef || !turnRef) return null;
             const st = ensureState(topicRef, branchRef);
             const anchors = buildOutboundAnchors(messages, { topicRef });
+            const normalizedRagMode = normalizeClientRagMode(ragMode);
             const envelope = {
                 version: CCE_CLIENT_PROTOCOL_VERSION,
                 capabilities: Array.from(capabilities),
@@ -422,6 +435,7 @@ export function createClientContextContinuityCoordinator({ storage = null, maxPe
                 windowGeneration: st.windowGeneration,
                 turnRef: String(turnRef),
                 anchors,
+                ...(normalizedRagMode ? { ragMode: normalizedRagMode } : {}),
                 ...(st.pendingCommitAck ? { commitAck: st.pendingCommitAck } : {}),
                 ...(st.pendingInvalidations.length > 0 ? { invalidations: st.pendingInvalidations.slice() } : {}),
                 ...(st.forgetRules.size > 0 ? { forgetRules: Array.from(st.forgetRules.values()) } : {}),

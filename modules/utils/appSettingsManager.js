@@ -303,6 +303,7 @@ class SettingsManager extends EventEmitter {
             musicLyricsTranslateModel: '',
             desktopWidgetModel: '',
             enableContextContinuity: true,
+            contextContinuityRagMode: 'auto',
             enableContextCompaction: false,
             contextCompactionModel: '',
             contextCompactionFallbackModel: '',

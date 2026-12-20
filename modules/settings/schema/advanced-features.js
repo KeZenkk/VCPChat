@@ -2,7 +2,7 @@
 // 依赖行：净化深度容器依赖 enableContextSanitizer（typed-field-owners
 // 快照路径也按容器 id 直写其可见性，id 即锚点）。话题总结模型行为
 // model-input-container 复合控件保留原生输入与 SettingsManager 兼容命令。
-import { section, switchField, number, custom, text, textarea, disclosure } from './kernel.js';
+import { section, switchField, number, custom, text, textarea, select, disclosure } from './kernel.js';
 import { buildFormIcon } from '../render/shared.js';
 
 function buildModelPickerRow(doc, { rowId, inputId, buttonId, refreshButtonId, labelText, value = '', placeholder = '', hintText }) {
@@ -110,6 +110,29 @@ export const advancedFeaturesSection = section('advanced-features', '高级功�
                 placeholder: '留空使用默认接续提示词',
                 hint: '留空使用默认提示词。占位符 {{context_checkpoint}} 为快照，{{latest_diaries}} 为宿主保留的最新日记原文。',
                 when: ['enableContextCompaction'],
+            }),
+        ],
+    }),
+    disclosure('contextContinuitySettings', {
+        title: '上下文连续性与 RAG 缓存模式（CCE v2）',
+        description: '控制发往 VCPToolBox 的跨轮锚点协商协议与 RAG 投影模式；选择「自动」时跟随服务端渠道白名单（如 Stravia 自动走 epoch_delta_replay）。',
+        open: false,
+        fields: [
+            switchField('enableContextContinuity', {
+                label: '开启上下文连续性协议（CCE v2）',
+                hint: '默认开启；关闭后不向服务端发送 anchors / ragMode 等协商信封。',
+            }),
+            select('contextContinuityRagMode', {
+                label: 'RAG 缓存投影模式',
+                defaultValue: 'auto',
+                hint: 'epoch_delta_replay 原位冻结旧 RAG 并仅追加去重差集，适合 Stravia/Gemini 保缓存；tail_ephemeral 每轮尾叶拔插更省窗口。保存后下一条消息生效。',
+                when: ['enableContextContinuity'],
+                options: [
+                    { value: 'auto', label: '自动（跟随服务端白名单）' },
+                    { value: 'epoch_delta_replay', label: '原位冻结 + 差集尾增（epoch_delta_replay）' },
+                    { value: 'tail_ephemeral', label: '瞬态尾叶拔插（tail_ephemeral）' },
+                    { value: 'in_place_replay', label: '经典原位回放（in_place_replay）' },
+                ],
             }),
         ],
     }),

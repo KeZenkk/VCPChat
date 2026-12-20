@@ -326,7 +326,7 @@ function historicalPayload(payload) {
     delete historical.gpuPreference;
     delete historical.showTopbarWeather;
     delete historical.showComposerContextPressure;
-    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt', 'enableDesktopTaskNotification']) {
+    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt', 'enableContextContinuity', 'contextContinuityRagMode', 'enableDesktopTaskNotification']) {
         delete historical[key];
     }
     return historical;
@@ -547,6 +547,14 @@ test('上下文压缩设置独立保存主备模型、引擎提示词与两类�
     assert.equal(payload.contextCompactionModel, 'compressor-model');
     assert.equal(payload.contextCompactionFallbackModel, 'long-context-model');
     for (const [key, value] of Object.entries(values)) assert.equal(payload[key], value);
+});
+
+test('CCE v2 开关与 ragMode 下拉选择独立保存（默认 auto）', () => {
+    form.querySelector('#enableContextContinuity').checked = true;
+    form.querySelector('#contextContinuityRagMode').value = 'epoch_delta_replay';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.enableContextContinuity, true);
+    assert.equal(payload.contextContinuityRagMode, 'epoch_delta_replay');
 });
 
 test('图表修复模型设置默认留空并按 trim 语义独立保存', () => {

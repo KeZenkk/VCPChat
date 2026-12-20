@@ -334,3 +334,13 @@ test('VChat CCE 实机回归: prepareTopicAdmissionSingleChat 接入协调器注
     assert.equal(coord.getState('agent_live:topic_live').committedRevision, 1);
     assert.equal(coord.getState('agent_live:topic_live').hasPendingCandidate, false);
 });
+
+test('VChat CCE: buildEnvelope 仅在显式合法 ragMode（非 auto）时注入 ragMode', () => {
+    const coord = createClientContextContinuityCoordinator();
+    const eAuto = coord.buildEnvelope({ topicRef: 'a:t', turnRef: 'u1', messages: [], ragMode: 'auto' });
+    assert.equal(eAuto.ragMode, undefined);
+    const eEpoch = coord.buildEnvelope({ topicRef: 'a:t', turnRef: 'u2', messages: [], ragMode: 'epoch_delta_replay' });
+    assert.equal(eEpoch.ragMode, 'epoch_delta_replay');
+    const eBad = coord.buildEnvelope({ topicRef: 'a:t', turnRef: 'u3', messages: [], ragMode: 'bogus_mode' });
+    assert.equal(eBad.ragMode, undefined);
+});
