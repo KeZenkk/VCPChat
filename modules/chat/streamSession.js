@@ -55,12 +55,43 @@ export function createStreamSession(request = {}) {
                 const tool_calls = freeze(calls.map(call => freeze({
                     id: call.id,
                     type: call.type,
+                    ...(call.extra_content !== undefined ? { extra_content: call.extra_content } : {}),
                     function: freeze({ name: call.function.name, arguments: call.function.arguments }),
                 })));
+                const reasoning_content = typeof chunk?.vcpHostedReasoning === 'string' && chunk.vcpHostedReasoning
+                    ? chunk.vcpHostedReasoning : '';
                 return update({
                     status: 'streaming',
-                    assistantSegments: freeze([...segments, freeze({ tool_calls })]),
-                }, { type: 'hosted_tool_calls', tool_calls });
+                    assistantSegments: freeze([...segments, freeze({
+                        tool_calls,
+                        ...(reasoning_content ? { reasoning_content } : {}),
+                    })]),
+                }, {
+                    type: 'hosted_tool_calls',
+                    tool_calls,
+                    ...(reasoning_content ? { reasoning_content } : {}),
+                });
+            }
+            const results = chunk?.vcpHostedToolResults;
+            if (Array.isArray(results) && results.length && state.assistantSegments?.length) {
+                const frozenResults = freeze(results
+                    .filter(r => r && typeof r.tool_call_id === 'string' && r.tool_call_id)
+                    .map(r => freeze({ tool_call_id: r.tool_call_id, content: r.content })));
+                if (frozenResults.length) {
+                    const segs = [...state.assistantSegments];
+                    let targetIdx = -1;
+                    for (let i = segs.length - 1; i >= 0; i--) {
+                        if (segs[i]?.receipt || segs[i]?.tool_calls) { targetIdx = i; break; }
+                    }
+                    if (targetIdx >= 0) {
+                        segs[targetIdx] = freeze({ ...segs[targetIdx], tool_results: frozenResults });
+                        return update({
+                            status: 'streaming',
+                            assistantSegments: freeze(segs),
+                        }, { type: 'hosted_tool_results', tool_results: frozenResults });
+                    }
+                }
+                return false;
             }
             const text = typeof chunk === 'string' ? chunk : String(chunk?.text || '');
             if (!text) return false;

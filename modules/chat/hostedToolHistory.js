@@ -32,15 +32,23 @@ export function splitHostedAssistantTurns(segments) {
     const turns = [];
     let content = '';
     let pending = null;
+    let pendingReasoning = '';
+    let pendingResults = null;
     const flush = () => {
         if (content.trim()) turns.push({ content });
         content = '';
         pending = null;
+        pendingReasoning = '';
+        pendingResults = null;
     };
     for (const segment of segments) {
         if (Array.isArray(segment?.tool_calls) && segment.tool_calls.length) {
             if (pending) flush();
             pending = segment.tool_calls;
+            pendingReasoning = typeof segment.reasoning_content === 'string' && segment.reasoning_content
+                ? segment.reasoning_content : '';
+            pendingResults = Array.isArray(segment.tool_results) && segment.tool_results.length
+                ? segment.tool_results : null;
             continue;
         }
         if (typeof segment?.content !== 'string') continue;
@@ -51,9 +59,19 @@ export function splitHostedAssistantTurns(segments) {
         const sealed = splitLeadingReceipt(segment.content);
         if (sealed) {
             const { rest, receipt } = sealed;
-            turns.push({ content, tool_calls: pending, receipt });
+            const tool_results = Array.isArray(segment.tool_results) && segment.tool_results.length
+                ? segment.tool_results : pendingResults;
+            turns.push({
+                content,
+                tool_calls: pending,
+                receipt,
+                ...(pendingReasoning ? { reasoning_content: pendingReasoning } : {}),
+                ...(tool_results ? { tool_results } : {}),
+            });
             content = rest;
             pending = null;
+            pendingReasoning = '';
+            pendingResults = null;
         } else {
             flush();
             // With a role wrapper or bare batch prefix this is a partial receipt,
@@ -65,8 +83,28 @@ export function splitHostedAssistantTurns(segments) {
     return turns;
 }
 
-/** Replay prose and sealed receipts; native call IDs belong to the live loop. */
-export function expandHostedHistoryMessage(message, { onSealedCalls } = {}) {
+function pairCompleteNativeResults(toolCalls, toolResults) {
+    if (!Array.isArray(toolCalls) || !toolCalls.length || !Array.isArray(toolResults) || !toolResults.length) {
+        return null;
+    }
+    const byId = new Map();
+    for (const item of toolResults) {
+        if (!item || typeof item.tool_call_id !== 'string' || !item.tool_call_id || item.content === undefined) {
+            return null;
+        }
+        if (byId.has(item.tool_call_id)) return null;
+        byId.set(item.tool_call_id, item.content);
+    }
+    const paired = [];
+    for (const call of toolCalls) {
+        if (!call?.id || !byId.has(call.id)) return null;
+        paired.push({ role: 'tool', tool_call_id: call.id, content: byId.get(call.id) });
+    }
+    return paired;
+}
+
+/** Replay prose and sealed receipts; native call IDs replay only when intact & enabled. */
+export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNativeFc = false } = {}) {
     if (message?.role !== 'assistant' || !Array.isArray(message.assistantSegments)) return [message];
     const { assistantSegments, ...base } = message;
     delete base.tool_calls;
@@ -76,7 +114,22 @@ export function expandHostedHistoryMessage(message, { onSealedCalls } = {}) {
     if (typeof base.content === 'string' && flat !== base.content) return [base];
     const projected = [];
     let hasAssistant = false;
-    for (const { content, receipt, tool_calls } of splitHostedAssistantTurns(assistantSegments)) {
+    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of splitHostedAssistantTurns(assistantSegments)) {
+        const nativeResults = preserveNativeFc && !onSealedCalls
+            ? pairCompleteNativeResults(tool_calls, tool_results)
+            : null;
+        if (tool_calls && nativeResults) {
+            projected.push({
+                ...base,
+                content: content.trim() ? content : '',
+                ...(reasoning_content ? { reasoning_content } : {}),
+                tool_calls,
+                ...(hasAssistant ? { attachments: [] } : {}),
+            });
+            hasAssistant = true;
+            projected.push(...nativeResults);
+            continue;
+        }
         if (content.trim() || (!hasAssistant && base.attachments?.length)) {
             projected.push({ ...base, content, ...(hasAssistant ? { attachments: [] } : {}) });
             hasAssistant = true;

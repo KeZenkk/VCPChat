@@ -125,7 +125,14 @@ export function createStreamCoordinator({ run, persist, reportError = console.er
             pushChunk(chunk) {
                 if (!owns(record) || !record.session.pushChunk(chunk, generation)) return false;
                 if (Array.isArray(chunk?.vcpHostedToolCalls) && chunk.vcpHostedToolCalls.length) {
-                    publish(record, { type: 'hosted_tool_calls', tool_calls: record.session.snapshot.assistantSegments.at(-1).tool_calls });
+                    const seg = record.session.snapshot.assistantSegments.at(-1);
+                    publish(record, {
+                        type: 'hosted_tool_calls',
+                        tool_calls: seg.tool_calls,
+                        ...(seg.reasoning_content ? { reasoning_content: seg.reasoning_content } : {}),
+                    });
+                } else if (Array.isArray(chunk?.vcpHostedToolResults) && chunk.vcpHostedToolResults.length) {
+                    publish(record, { type: 'hosted_tool_results', tool_results: chunk.vcpHostedToolResults });
                 } else {
                     publish(record, { type: 'chunk', text: typeof chunk === 'string' ? chunk : String(chunk?.text || '') });
                 }

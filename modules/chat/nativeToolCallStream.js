@@ -3,6 +3,7 @@ import { normalizeStreamChunk } from './contentRuntime.js';
 /** One assembler per stream operation. This projects calls; it never executes them. */
 export function createNativeToolCallStream() {
     const pending = new Map();
+    let pendingReasoning = '';
     let invalid = false;
 
     function validArguments(raw) {
@@ -14,13 +15,15 @@ export function createNativeToolCallStream() {
 
     function flush() {
         const calls = [...pending].sort(([a], [b]) => a - b).map(([, call]) => call);
+        const reasoning = pendingReasoning;
         pending.clear();
+        pendingReasoning = '';
         const valid = !invalid && calls.length > 0
             && new Set(calls.map(call => call.id)).size === calls.length
             && calls.every(call => call.id && call.type === 'function' && call.function.name
                 && call.function.arguments && validArguments(call.function.arguments));
         invalid = false;
-        return valid ? [{ vcpHostedToolCalls: calls }] : [];
+        return valid ? [{ vcpHostedToolCalls: calls, ...(reasoning ? { vcpHostedReasoning: reasoning } : {}) }] : [];
     }
 
     function append(parts, complete) {
@@ -43,6 +46,7 @@ export function createNativeToolCallStream() {
                 else if (complete) call.function[key] = part.function[key];
                 else call.function[key] += part.function[key];
             }
+            if (part.extra_content !== undefined) call.extra_content = part.extra_content;
             pending.set(index, call);
         }
     }
@@ -61,9 +65,19 @@ export function createNativeToolCallStream() {
             // omits an intermediate finish_reason in a multi-round response.
             if (text && !calls?.length) output.push(...flush());
             if (text) output.push(text);
+            if (typeof choice?.delta?.vcp_reasoning_content === 'string' && choice.delta.vcp_reasoning_content) {
+                pendingReasoning = choice.delta.vcp_reasoning_content;
+            }
             append(calls, Boolean(choice?.message));
             if (choice?.delta?.vcp_tool_calls_complete === true || choice?.message?.tool_calls || choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'stop') {
                 output.push(...flush());
+            }
+            const rawToolResults = Array.isArray(chunk?.vcp_tool_results)
+                ? chunk.vcp_tool_results
+                : (Array.isArray(choice?.delta?.vcp_tool_results) ? choice.delta.vcp_tool_results : null);
+            if (rawToolResults && rawToolResults.length) {
+                const results = rawToolResults.filter(r => r && typeof r.tool_call_id === 'string' && r.tool_call_id);
+                if (results.length) output.push({ vcpHostedToolResults: results });
             }
             return output;
         },

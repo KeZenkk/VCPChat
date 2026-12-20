@@ -2041,7 +2041,27 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
     const activeContext = messageContextMap.get(messageId);
     if (streamOperationId && activeContext?.streamOperationId && activeContext.streamOperationId !== streamOperationId) return false;
     const hostedCalls = chunkData?.vcpHostedToolCalls;
+    const hostedResults = chunkData?.vcpHostedToolResults;
+    const hostedReasoning = typeof chunkData?.vcpHostedReasoning === 'string' && chunkData.vcpHostedReasoning
+        ? chunkData.vcpHostedReasoning : '';
     const preview = chunkData?.vcpFcPreview;
+    if (Array.isArray(hostedResults) && hostedResults.length) {
+        const state = getOrCreateStreamSegmentState(messageId);
+        if (state.hostedSegments?.length) {
+            let targetIdx = -1;
+            for (let i = state.hostedSegments.length - 1; i >= 0; i--) {
+                if (state.hostedSegments[i]?.receipt || state.hostedSegments[i]?.tool_calls) { targetIdx = i; break; }
+            }
+            if (targetIdx >= 0) {
+                state.hostedSegments[targetIdx] = {
+                    ...state.hostedSegments[targetIdx],
+                    tool_results: hostedResults.filter(r => r && typeof r.tool_call_id === 'string' && r.tool_call_id),
+                };
+                state.hostedObservationDirty = true;
+            }
+        }
+        return;
+    }
     if (preview !== undefined || (Array.isArray(hostedCalls) && hostedCalls.length)) {
         const state = getOrCreateStreamSegmentState(messageId);
         if (preview) {
@@ -2061,7 +2081,10 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
         if (preview === null) return;
         const text = accumulatedStreamText.get(messageId);
         state.hostedSegments ??= text ? [{ content: text }] : [];
-        state.hostedSegments.push({ tool_calls: hostedCalls });
+        state.hostedSegments.push({
+            tool_calls: hostedCalls,
+            ...(hostedReasoning ? { reasoning_content: hostedReasoning } : {}),
+        });
         state.hostedObservationDirty = true;
         const queue = streamingChunkQueues.get(messageId);
         if (queue) queue.length = 0;

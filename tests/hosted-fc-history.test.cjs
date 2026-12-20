@@ -197,3 +197,72 @@ test('draft decoder accepts every split and resets on rejection', async () => {
     const { saved } = await runStream([preview({ index: 0, arguments: '{' }), { vcp_fc_preview: null }, 'ok']);
     assert.equal(saved.assistantSegments, undefined);
 });
+
+test('preserveNativeFc replays complete sealed turns with reasoning/extra and falls back when incomplete or edited', async () => {
+    const c1 = { ...call('alpha'), extra_content: { google: { thought_signature: 'sig_alpha' } } };
+    const c2 = call('beta');
+    const fcPacket = {
+        choices: [{
+            index: 0,
+            delta: {
+                tool_calls: [c1, c2],
+                vcp_tool_calls_complete: true,
+                vcp_reasoning_content: '[Stravia · Ref · TestAnchor]',
+            },
+            finish_reason: null,
+        }],
+    };
+    const toolResultsPacket = {
+        choices: [{
+            index: 0,
+            delta: {
+                vcp_tool_results: [
+                    { tool_call_id: 'alpha', content: 'result-alpha' },
+                    { tool_call_id: 'beta', content: 'result-beta' },
+                ],
+            },
+            finish_reason: null,
+        }],
+    };
+    const { saved } = await runStream(['前导', fcPacket, toolResultsPacket, receipt('ok'), '收尾']);
+    // 恒等式：所有 segment content 拼接仍严格等于 message.content
+    assert.equal(saved.assistantSegments.map(s => s.content ?? '').join(''), saved.content);
+    const callSeg = saved.assistantSegments.find(s => s.tool_calls);
+    const receiptSeg = saved.assistantSegments.find(s => s.receipt);
+    assert.equal(callSeg.reasoning_content, '[Stravia · Ref · TestAnchor]');
+    assert.deepEqual(callSeg.tool_calls[0].extra_content, { google: { thought_signature: 'sig_alpha' } });
+    assert.deepEqual(callSeg.tool_results || receiptSeg.tool_results, [
+        { tool_call_id: 'alpha', content: 'result-alpha' },
+        { tool_call_id: 'beta', content: 'result-beta' },
+    ]);
+
+    const { expandHostedHistoryMessage } = await import('../modules/chat/hostedToolHistory.js');
+    // 默认关闭 preserveNativeFc：保持既有压扁行为
+    const flattened = expandHostedHistoryMessage(saved);
+    assert.ok(flattened.every(m => !m.tool_calls && !m.tool_call_id));
+    // 显式开启 preserveNativeFc：完整配对直通回放 assistant + role:tool
+    const replayed = expandHostedHistoryMessage(saved, { preserveNativeFc: true });
+    assert.deepEqual(replayed.map(m => m.role), ['assistant', 'tool', 'tool', 'assistant']);
+    assert.equal(replayed[0].reasoning_content, '[Stravia · Ref · TestAnchor]');
+    assert.equal(replayed[0].tool_calls.length, 2);
+    assert.equal(replayed[1].tool_call_id, 'alpha');
+    assert.equal(replayed[1].content, 'result-alpha');
+    assert.equal(replayed[2].tool_call_id, 'beta');
+    assert.equal(replayed[2].content, 'result-beta');
+    assert.equal(replayed[3].content, '收尾');
+
+    // 缺一条 tool_result -> 自动降级回压扁回执，绝不制造悬垂调用
+    const incomplete = {
+        ...saved,
+        assistantSegments: saved.assistantSegments.map(s => (s.tool_calls || s.receipt ? { ...s, tool_results: [{ tool_call_id: 'alpha', content: 'only-one' }] } : s)),
+    };
+    const fallbackIncomplete = expandHostedHistoryMessage(incomplete, { preserveNativeFc: true });
+    assert.ok(fallbackIncomplete.every(m => !m.tool_calls && !m.tool_call_id));
+    assert.ok(fallbackIncomplete.some(m => m.role === 'user' && m.content === receipt('ok')));
+
+    // 手工改过气泡正文导致 flat !== content -> 自动降级
+    const edited = { ...saved, content: saved.content + '（已编辑）' };
+    const fallbackEdited = expandHostedHistoryMessage(edited, { preserveNativeFc: true });
+    assert.deepEqual(fallbackEdited.map(m => m.role), ['assistant']);
+    assert.equal(fallbackEdited[0].tool_calls, undefined);
+});

@@ -151,9 +151,15 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 drafts.clear();
                 tool_calls = [...tool_calls, ...event.tool_calls];
                 pendingHostedOffset = accumulatedText.length;
-                (projection?.append || capabilities.append)(messageId, { vcpHostedToolCalls: event.tool_calls }, context, operationId);
+                (projection?.append || capabilities.append)(messageId, {
+                    vcpHostedToolCalls: event.tool_calls,
+                    ...(event.reasoning_content ? { vcpHostedReasoning: event.reasoning_content } : {}),
+                }, context, operationId);
                 demandVersion += 1;
                 checkDemand();
+            }
+            if (event.type === 'hosted_tool_results') {
+                (projection?.append || capabilities.append)(messageId, { vcpHostedToolResults: event.tool_results }, context, operationId);
             }
             if (event.type === 'chunk') {
                 (projection?.append || capabilities.append)(messageId, event.text, context, operationId);

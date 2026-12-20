@@ -451,16 +451,22 @@ async function assembleRequestMessages({
     const retainedHistory = selectAgentContextHistory(effectiveContextHistory(history), agentConfig);
     const hasTemporaryPrompt = Boolean(temporaryPrompt?.trim());
     if (hasTemporaryPrompt) currentUserMessage = { role: 'user', content: temporaryPrompt };
-    const outboundHistory = retainedHistory.flatMap(message => expandHostedHistoryMessage(message));
+    let snapshot = conversationSnapshot;
+    if (snapshot === undefined && typeof electronAPI.resolveConversationContext === 'function') {
+        snapshot = await electronAPI.resolveConversationContext({ type: 'agent', id: context.agentId });
+        if (!snapshot?.success) throw new Error(snapshot?.error || '无法解析会话配置');
+    }
+    if (snapshot !== undefined && snapshot !== null && !snapshot.success) {
+        throw new Error(snapshot.error || '无法解析会话配置');
+    }
+    const fcRule = snapshot?.rules?.find?.(rule => rule?.runtimeSwitch === true &&
+        rule.id === 'builtin_hosted_native_fc' && rule.source === 'official' && rule.enabled === true);
+    const hostedNativeFc = fcRule ? (fcRule.functionDescription || true) : false;
+    const outboundHistory = retainedHistory.flatMap(message => expandHostedHistoryMessage(
+        message,
+        hostedNativeFc ? { preserveNativeFc: true } : undefined,
+    ));
     const effectiveHistory = hasTemporaryPrompt ? [...outboundHistory, currentUserMessage] : outboundHistory;
-        let snapshot = conversationSnapshot;
-        if (snapshot === undefined && typeof electronAPI.resolveConversationContext === 'function') {
-            snapshot = await electronAPI.resolveConversationContext({ type: 'agent', id: context.agentId });
-            if (!snapshot?.success) throw new Error(snapshot?.error || '无法解析会话配置');
-        }
-        if (snapshot !== undefined && snapshot !== null && !snapshot.success) {
-            throw new Error(snapshot.error || '无法解析会话配置');
-        }
         const engine = resolveTavernEngine(tavernEngine);
         const rules = Array.isArray(tavernRules)
             ? tavernRules
@@ -509,6 +515,7 @@ async function assembleRequestMessages({
                     && content.every(part => part.type === 'text' && !part.text?.trim()) ? null : content,
                 ...(isContextCheckpoint(historyMessage) ? { __vcpContextCheckpoint: true } : {}),
                 ...(historyMessage.name ? { name: historyMessage.name } : {}),
+                ...(historyMessage.reasoning_content ? { reasoning_content: historyMessage.reasoning_content } : {}),
                 ...(historyMessage.tool_calls ? { tool_calls: historyMessage.tool_calls } : {}),
                 ...(historyMessage.tool_call_id ? { tool_call_id: historyMessage.tool_call_id } : {}),
             }, historyMessage));
@@ -537,9 +544,6 @@ async function assembleRequestMessages({
         }
 
         const messagesForVCP = applyContextRules(messages, rules, engine);
-        const fcRule = snapshot?.rules?.find?.(rule => rule?.runtimeSwitch === true &&
-            rule.id === 'builtin_hosted_native_fc' && rule.source === 'official' && rule.enabled === true);
-        const hostedNativeFc = fcRule ? (fcRule.functionDescription || true) : false;
         return { messagesForVCP, conversationSnapshot: snapshot, retainedHistory, hostedNativeFc };
 }
 
