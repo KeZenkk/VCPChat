@@ -23,20 +23,35 @@ export function appendAssistantSegmentText(segments, text) {
     const prefix = extend ? segments.slice(0, -1) : segments;
     const incoming = (extend ? tail.content : '') + text;
     const sealed = prefix.at(-1)?.tool_calls && splitLeadingReceipt(incoming);
-    if (!sealed) return [...prefix, Object.freeze({ content: incoming })];
+    if (!sealed) {
+        return [...prefix, Object.freeze({
+            content: incoming,
+            ...(extend && tail?.reasoning_content ? { reasoning_content: tail.reasoning_content } : {}),
+        })];
+    }
     return [...prefix, Object.freeze({ content: sealed.raw, receipt: true }),
-        ...(sealed.rest ? [Object.freeze({ content: sealed.rest })] : [])];
+        ...(sealed.rest ? [Object.freeze({
+            content: sealed.rest,
+            ...(extend && tail?.reasoning_content ? { reasoning_content: tail.reasoning_content } : {}),
+        })] : [])];
 }
 /** Storage remains one chat bubble; only this projection builds replayable turns. */
 export function splitHostedAssistantTurns(segments) {
     const turns = [];
     let content = '';
+    let proseReasoning = '';
     let pending = null;
     let pendingReasoning = '';
     let pendingResults = null;
     const flush = () => {
-        if (content.trim()) turns.push({ content });
+        if (content.trim()) {
+            turns.push({
+                content,
+                ...(proseReasoning ? { reasoning_content: proseReasoning } : {}),
+            });
+        }
         content = '';
+        proseReasoning = '';
         pending = null;
         pendingReasoning = '';
         pendingResults = null;
@@ -49,11 +64,15 @@ export function splitHostedAssistantTurns(segments) {
                 ? segment.reasoning_content : '';
             pendingResults = Array.isArray(segment.tool_results) && segment.tool_results.length
                 ? segment.tool_results : null;
+            proseReasoning = '';
             continue;
         }
         if (typeof segment?.content !== 'string') continue;
         if (!pending) {
             content += segment.content;
+            if (typeof segment.reasoning_content === 'string' && segment.reasoning_content) {
+                proseReasoning = segment.reasoning_content;
+            }
             continue;
         }
         const sealed = splitLeadingReceipt(segment.content);
@@ -69,6 +88,8 @@ export function splitHostedAssistantTurns(segments) {
                 ...(tool_results ? { tool_results } : {}),
             });
             content = rest;
+            proseReasoning = rest && typeof segment.reasoning_content === 'string' && segment.reasoning_content
+                ? segment.reasoning_content : '';
             pending = null;
             pendingReasoning = '';
             pendingResults = null;
@@ -76,7 +97,11 @@ export function splitHostedAssistantTurns(segments) {
             flush();
             // With a role wrapper or bare batch prefix this is a partial receipt,
             // not model prose. Leave it in history, but never replay it as dialogue.
-            if (!/^\s*<<<\[(?:ROLE_DIVIDE_USER|VCP_TOOL_BATCH_START)/u.test(segment.content)) content = segment.content;
+            if (!/^\s*<<<\[(?:ROLE_DIVIDE_USER|VCP_TOOL_BATCH_START)/u.test(segment.content)) {
+                content = segment.content;
+                proseReasoning = typeof segment.reasoning_content === 'string' && segment.reasoning_content
+                    ? segment.reasoning_content : '';
+            }
         }
     }
     flush();
@@ -110,6 +135,7 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
     delete base.tool_calls;
     delete base.tool_call_id;
     delete base.function_call;
+    delete base.reasoning_content;
     const flat = assistantSegments.map(segment => segment?.content ?? '').join('');
     if (typeof base.content === 'string' && flat !== base.content) return [base];
     const projected = [];
@@ -131,7 +157,12 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
             continue;
         }
         if (content.trim() || (!hasAssistant && base.attachments?.length)) {
-            projected.push({ ...base, content, ...(hasAssistant ? { attachments: [] } : {}) });
+            projected.push({
+                ...base,
+                content,
+                ...(!onSealedCalls && reasoning_content ? { reasoning_content } : {}),
+                ...(hasAssistant ? { attachments: [] } : {}),
+            });
             hasAssistant = true;
         }
         if (tool_calls) {
@@ -177,7 +208,8 @@ export function reconcileEditedAssistantSegments(segments, text) {
         if (next > start && offset < end || !placed && start >= offset && start < next) {
             const from = Math.max(0, start - offset);
             const to = Math.min(segment.content.length, end - offset);
-            result[index] = { ...segment, content: segment.content.slice(0, from) + (placed ? '' : inserted) + segment.content.slice(to) };
+            const { reasoning_content: _staleReasoning, ...restSegment } = segment;
+            result[index] = { ...restSegment, content: segment.content.slice(0, from) + (placed ? '' : inserted) + segment.content.slice(to) };
             placed = true;
         }
         offset = next;

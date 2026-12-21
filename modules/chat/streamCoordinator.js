@@ -133,6 +133,8 @@ export function createStreamCoordinator({ run, persist, reportError = console.er
                     });
                 } else if (Array.isArray(chunk?.vcpHostedToolResults) && chunk.vcpHostedToolResults.length) {
                     publish(record, { type: 'hosted_tool_results', tool_results: chunk.vcpHostedToolResults });
+                } else if (typeof chunk?.vcpFinalReasoning === 'string' && chunk.vcpFinalReasoning) {
+                    publish(record, { type: 'final_reasoning', reasoning_content: chunk.vcpFinalReasoning });
                 } else {
                     publish(record, { type: 'chunk', text: typeof chunk === 'string' ? chunk : String(chunk?.text || '') });
                 }

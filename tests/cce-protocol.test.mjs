@@ -344,3 +344,48 @@ test('VChat CCE: buildEnvelope 仅在显式合法 ragMode（非 auto）时注入
     const eBad = coord.buildEnvelope({ topicRef: 'a:t', turnRef: 'u3', messages: [], ragMode: 'bogus_mode' });
     assert.equal(eBad.ragMode, undefined);
 });
+
+test('VChat CCE: 长耗时流式工具轮（>180s 乃至 20 分钟）落盘确认仍正常签出 commitAck，无绑定陈旧候选仍按过期拒绝', () => {
+    let clock = 10_000;
+    const coord = createClientContextContinuityCoordinator({ now: () => clock });
+    const topicRef = 'agent_long:topic_long';
+    assert.equal(coord.noteServerCandidate({
+        topicRef,
+        candidateRef: 'cand_long_20m',
+        turnRef: 'admission_long_1',
+        baseRevision: 0,
+        expiresAt: clock + 180_000,
+    }), true);
+    clock += 1_200_000;
+    const ack = coord.confirmHistoryPersisted({
+        topicRef,
+        turnRef: 'admission_long_1',
+        candidateRef: 'cand_long_20m',
+        committedAnchors: [{ messageId: 'u1', revision: 'r1' }, { messageId: 'admission_long_1', revision: 'r2' }],
+    });
+    assert.equal(ack.committedRevision, 1);
+    assert.equal(ack.hasCommitAck, true);
+    const nextEnv = coord.buildEnvelope({
+        topicRef,
+        turnRef: 'admission_long_2',
+        messages: [{ id: 'u1', role: 'user', content: 'next' }],
+    });
+    assert.equal(nextEnv.commitAck?.candidateRef, 'cand_long_20m');
+    assert.equal(nextEnv.commitAck?.committedRevision, 1);
+
+    // 未关联 turnRef 的过期悬空候选依然严格拒绝
+    assert.equal(coord.noteServerCandidate({
+        topicRef,
+        candidateRef: 'cand_stale',
+        turnRef: '',
+        baseRevision: 1,
+        expiresAt: clock + 60_000,
+    }), true);
+    clock += 120_000;
+    const staleAck = coord.confirmHistoryPersisted({
+        topicRef,
+        turnRef: null,
+        committedAnchors: [],
+    });
+    assert.equal(staleAck.hasCommitAck, false);
+});

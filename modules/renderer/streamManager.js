@@ -2274,6 +2274,7 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
             context: storedContext,
             content: finalFullText,
             assistantSegments,
+            reasoning_content: finalPayload?.reasoning_content,
             finishReason,
             usage: finalPayload?.usage,
             visible: isForCurrentView,

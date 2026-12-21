@@ -1640,6 +1640,7 @@ function initialize(mainWindow, context) {
                 if (msg.name) sanitizedMsg.name = msg.name;
                 if (msg.tool_calls) sanitizedMsg.tool_calls = msg.tool_calls;
                 if (msg.tool_call_id) sanitizedMsg.tool_call_id = msg.tool_call_id;
+                if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) sanitizedMsg.reasoning_content = msg.reasoning_content;
                 // 内部元数据仅用于最终请求体生成 vcpchatExtensions，不会进入 messages[]。
                 if (msg.__vcpchatTimestampMeta) sanitizedMsg.__vcpchatTimestampMeta = msg.__vcpchatTimestampMeta;
 
@@ -1889,15 +1890,15 @@ function initialize(mainWindow, context) {
                 const failure = await readChatHttpError(response);
                 console.error('[Main - sendToVCP]', failure.error);
                 trajectoryCall.finish({ error: { name: 'HTTPError', message: failure.error } });
-                const cceCandidate = parseCceCandidateHeader(response.headers?.get?.('x-vcp-cce-candidate'));
 
-            if (modelConfig.stream === true) {
+                if (modelConfig.stream === true) {
                     sendStreamPayload({ type: 'error', ...failure, messageId, context });
                     return { streamError: true, ...failure };
                 }
                 if (!isGroupCall) hostHooks.emit('chat:stream-payload', { type: 'error', ...failure, messageId, context });
                 return failure;
             }
+            const cceCandidate = parseCceCandidateHeader(response.headers?.get?.('x-vcp-cce-candidate'));
 
             if (modelConfig.stream === true) {
                 handoff?.setSupported(response.headers?.get?.('x-vcp-tool-loop-handoff') === '1');

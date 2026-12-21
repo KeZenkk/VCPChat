@@ -3261,6 +3261,7 @@ function initializeMessageRenderer(refs) {
         isMessageActive: messageId => streamManager.isMessageActive?.(messageId),
         inspectMessageContextVisibility,
         setMessageContextItemsVisibility,
+        contextContinuityCoordinator: mainRendererReferences.contextContinuityCoordinator || null,
         extractSpeakableTextFromContentElement: extractSpeakableTextFromContentElement,
     });
 
