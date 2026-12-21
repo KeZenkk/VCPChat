@@ -258,6 +258,7 @@ export function createMainChatSurfaceAdapter({
     renderer.initializeMessageRenderer({
         ...renderDependencies,
         chatDomRenderer: surface.renderer,
+        contextContinuityCoordinator: streamServices.chatManager?.getContextContinuityCoordinator?.() || null,
         streamStartCapability: message => streamServices.streamProjection.startStreamingMessage(message),
         cancelStreamAdmissionRelay: messageId => streamServices.chatManager?.cancelStreamAdmissionRelay?.(messageId),
         cancelStreamCapability: (messageId, reason) => bridge.cancelOperation(messageId, reason),

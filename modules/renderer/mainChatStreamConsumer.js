@@ -199,6 +199,12 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 throw terminal.error || new Error(`Stream projection failed: ${messageId}`);
             }
             let assistantSegments = value.snapshot?.assistantSegments;
+            const finalReasoning = !assistantSegments
+                && terminal.kind === 'completed'
+                && typeof value.snapshot?.reasoning_content === 'string'
+                && value.snapshot.reasoning_content
+                ? value.snapshot.reasoning_content
+                : undefined;
             if (drafts.size) {
                 const text = value.snapshot?.text || '';
                 assistantSegments = [...(assistantSegments ?? (text ? [{ content: text }] : [])),
@@ -221,7 +227,8 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 terminal.kind === 'completed' ? (terminal.finishReason || 'completed') : terminal.kind,
                 terminal.context || context,
                 { fullResponse, error, streamOperationId: operationId, usage: terminal.kind === 'completed' ? terminal.usage : undefined,
-                    ...(assistantSegments ? { assistantSegments } : {}) },
+                    ...(assistantSegments ? { assistantSegments } : {}),
+                    ...(!assistantSegments && finalReasoning ? { reasoning_content: finalReasoning } : {}) },
             );
             if (!projected) throw new Error(`Stream terminal projection failed: ${messageId}`);
 

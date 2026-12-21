@@ -4,6 +4,11 @@ import { identifyToolCard, removeToolCard, toolCardRevision } from './toolCardHi
 import { effectiveContextHistory, isContextCheckpoint } from '../chat/contextCompactionState.js';
 import { assertContextWithinLimit } from '../chat/contextCompactionService.js';
 import { assembleRequestMessages, joinAgentTopicHistoryPath } from '../chat/chatContextPipeline.js';
+import {
+    buildOutboundAnchors,
+    formatTopicRef,
+    isClientContextContinuityEnabled,
+} from '../chat/contextContinuityClient.js';
 
 /** Creates one context-menu state owner for one MessageRenderer instance. */
 export function createMessageContextMenu() {
@@ -1355,6 +1360,8 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
                         historicalAppendedText += `\n\n[附加文件: ${filePathForContext} ${pageHint}]\n${effectiveExtractedText || ''}`;
                     } else if (effectiveExtractedText) {
                         historicalAppendedText += `\n\n[附加文件: ${filePathForContext}]\n${effectiveExtractedText}\n[/附加文件结束: ${att.name || '未知文件'}]`;
+                    } else if (typeof effectiveType === 'string' && effectiveType.startsWith('image/')) {
+                        historicalAppendedText += `\n\n[附加图片: ${filePathForContext}]`;
                     } else {
                         historicalAppendedText += `\n\n[附加文件: ${filePathForContext}]`;
                     }
@@ -1488,6 +1495,26 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
             buildMessageContent: buildRegenerationContent,
         });
+        const cceCoordinator = contextMenuDependencies.contextContinuityCoordinator
+            || mainRefs.contextContinuityCoordinator
+            || null;
+        const cceTopicRef = formatTopicRef(context.agentId, context.topicId);
+        let cceEnvelope = null;
+        if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettingsVal) && !context.isGroupMessage) {
+            cceEnvelope = cceCoordinator.buildEnvelope({
+                topicRef: cceTopicRef,
+                branchRef: context.branchRef || 'main',
+                turnRef: regenerationThinkingMessage.id,
+                messages: messagesForVCP,
+                ragMode: globalSettingsVal.contextContinuityRagMode,
+            });
+        }
+        const dispatchContext = {
+            ...context,
+            agentName: agentConfig.name || context.agentName || context.agentId,
+            ...(hostedNativeFc ? { hostedNativeFc } : {}),
+            ...(cceEnvelope ? { cceEnvelope } : {}),
+        };
         const modelConfigForVCP = {
             model: agentConfig.model,
             temperature: parseFloat(agentConfig.temperature),
@@ -1498,7 +1525,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             stream: agentConfig.streamOutput === true || String(agentConfig.streamOutput) === 'true'
         };
         streamingRequested = modelConfigForVCP.stream;
-        streamContext = context;
+        streamContext = dispatchContext;
 
         // 准备请求期间（附件可能要重新提取）用户已按停止、占位已撤：不再发出，话题占用由外层归还
         if (mainRefs.currentSelectedItemRef.get()?.id === currentSelectedItemVal.id
@@ -1515,8 +1542,8 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
         if (streamingRequested && typeof startStreamFn === 'function') {
             await startStreamFn({
                 ...regenerationThinkingMessage,
-                ...context,
-                context,
+                ...dispatchContext,
+                context: dispatchContext,
                 content: '',
                 isThinking: true
             }, regenerationThinkingItem);
@@ -1531,8 +1558,18 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             modelConfigForVCP,
             regenerationThinkingMessage.id,
             false, // isGroupCall - legacy
-            hostedNativeFc ? { ...context, hostedNativeFc } : context
+            dispatchContext
         );
+        if (cceCoordinator && cceTopicRef && vcpResult?.cceCandidate?.candidateRef && isClientContextContinuityEnabled(globalSettingsVal)) {
+            cceCoordinator.noteServerCandidate?.({
+                topicRef: cceTopicRef,
+                branchRef: dispatchContext.branchRef || 'main',
+                candidateRef: vcpResult.cceCandidate.candidateRef,
+                turnRef: regenerationThinkingMessage.id,
+                baseRevision: vcpResult.cceCandidate.baseRevision,
+                expiresAt: vcpResult.cceCandidate.expiresAt,
+            });
+        }
 
         if (modelConfigForVCP.stream) {
             // 如果流启动失败，vcpResult 会包含错误信息
@@ -1609,6 +1646,17 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
                         && mainRefs.currentTopicIdRef.get() === currentTopicIdVal) {
                         mainRefs.currentChatHistoryRef.set([...saved.history]);
                         contextMenuDependencies.renderMessage(assistantMessage, false, true, null, { allowAutoMermaidRepair: true });
+                    }
+                    if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettingsVal)) {
+                        cceCoordinator.confirmHistoryPersisted?.({
+                            topicRef: cceTopicRef,
+                            branchRef: dispatchContext.branchRef || 'main',
+                            turnRef: regenerationThinkingMessage.id,
+                            committedAnchors: buildOutboundAnchors(
+                                saved.history.filter(m => m && m.isThinking !== true),
+                                { topicRef: cceTopicRef },
+                            ),
+                        });
                     }
                     return;
                 }

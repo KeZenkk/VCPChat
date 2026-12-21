@@ -93,6 +93,26 @@ export function createStreamSession(request = {}) {
                 }
                 return false;
             }
+            const finalReasoning = typeof chunk?.vcpFinalReasoning === 'string' && chunk.vcpFinalReasoning
+                ? chunk.vcpFinalReasoning : '';
+            if (finalReasoning) {
+                let nextSegments = state.assistantSegments;
+                if (Array.isArray(nextSegments) && nextSegments.length > 0) {
+                    const segs = [...nextSegments];
+                    const tail = segs.at(-1);
+                    if (tail && typeof tail.content === 'string' && !tail.receipt && !tail.tool_calls) {
+                        segs[segs.length - 1] = freeze({ ...tail, reasoning_content: finalReasoning });
+                    } else {
+                        segs.push(freeze({ content: '', reasoning_content: finalReasoning }));
+                    }
+                    nextSegments = freeze(segs);
+                }
+                return update({
+                    status: 'streaming',
+                    reasoning_content: finalReasoning,
+                    ...(nextSegments ? { assistantSegments: nextSegments } : {}),
+                }, { type: 'final_reasoning', reasoning_content: finalReasoning });
+            }
             const text = typeof chunk === 'string' ? chunk : String(chunk?.text || '');
             if (!text) return false;
             const segments = state.assistantSegments && freeze(appendAssistantSegmentText(state.assistantSegments, text));

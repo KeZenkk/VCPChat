@@ -37,7 +37,7 @@ export function createBrowserForgetStorage(prefix = 'vcp_cce_forget_v1:') {
     const mem = new Map();
     const getStore = () => {
         try {
-            if (typeof globalThis !== 'undefined' && globalThis.localStorage) {
+            if (typeof globalThis !== 'undefined' && globalThis.localStorage && typeof globalThis.localStorage.getItem === 'function' && typeof globalThis.localStorage.setItem === 'function') {
                 return globalThis.localStorage;
             }
         } catch { /* ignore restricted storage */ }
@@ -222,7 +222,7 @@ function stableMessageIdOf(message, fallbackSalt) {
 /**
  * 基于最终出站 messages[] 生成稳定、单调、无权力的 anchors[]。
  */
-export function buildOutboundAnchors(messages, { maxAnchors = 512, topicRef = 'default' } = {}) {
+export function buildOutboundAnchors(messages, { maxAnchors = 1024, topicRef = 'default' } = {}) {
     if (!Array.isArray(messages) || messages.length === 0) return [];
     const anchors = [];
     const seenOrdinal = new Map();
@@ -329,7 +329,7 @@ export function createClientContextContinuityCoordinator({ storage = null, maxPe
                 candidateRef: String(candidateRef),
                 turnRef: String(turnRef || ''),
                 baseRevision: typeof baseRevision === 'number' ? baseRevision : st.committedRevision,
-                expiresAt: typeof expiresAt === 'number' ? expiresAt : (now() + 180_000),
+                expiresAt: typeof expiresAt === 'number' ? expiresAt : (now() + 1_800_000),
             };
             return true;
         },
@@ -341,16 +341,23 @@ export function createClientContextContinuityCoordinator({ storage = null, maxPe
             if (!topicRef) return null;
             const st = ensureState(topicRef, branchRef);
             st.committedRevision += 1;
+            const activeStreamTurnMatch = Boolean(
+                st.pendingCandidate
+                && turnRef
+                && st.pendingCandidate.turnRef
+                && st.pendingCandidate.turnRef === turnRef
+                && (!candidateRef || st.pendingCandidate.candidateRef === candidateRef)
+            );
             const matchCand = st.pendingCandidate
                 && (!candidateRef || st.pendingCandidate.candidateRef === candidateRef)
                 && (!turnRef || !st.pendingCandidate.turnRef || st.pendingCandidate.turnRef === turnRef)
-                && st.pendingCandidate.expiresAt > now();
+                && (st.pendingCandidate.expiresAt > now() || activeStreamTurnMatch);
             if (matchCand) {
                 st.pendingCommitAck = {
                     candidateRef: st.pendingCandidate.candidateRef,
                     committedRevision: st.committedRevision,
                     committedAnchors: Array.isArray(committedAnchors)
-                        ? committedAnchors.slice(0, 512).map((a) => (typeof a === 'string' ? a : `${a.messageId}@${a.revision}`))
+                        ? committedAnchors.slice(0, 1024).map((a) => (typeof a === 'string' ? a : `${a.messageId}@${a.revision}`))
                         : [],
                 };
                 st.pendingCandidate = null;

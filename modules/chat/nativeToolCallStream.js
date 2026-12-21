@@ -16,14 +16,21 @@ export function createNativeToolCallStream() {
     function flush() {
         const calls = [...pending].sort(([a], [b]) => a - b).map(([, call]) => call);
         const reasoning = pendingReasoning;
+        const wasInvalid = invalid;
         pending.clear();
         pendingReasoning = '';
-        const valid = !invalid && calls.length > 0
+        invalid = false;
+        const valid = !wasInvalid && calls.length > 0
             && new Set(calls.map(call => call.id)).size === calls.length
             && calls.every(call => call.id && call.type === 'function' && call.function.name
                 && call.function.arguments && validArguments(call.function.arguments));
-        invalid = false;
-        return valid ? [{ vcpHostedToolCalls: calls, ...(reasoning ? { vcpHostedReasoning: reasoning } : {}) }] : [];
+        if (valid) {
+            return [{ vcpHostedToolCalls: calls, ...(reasoning ? { vcpHostedReasoning: reasoning } : {}) }];
+        }
+        if (!wasInvalid && calls.length === 0 && reasoning) {
+            return [{ vcpFinalReasoning: reasoning }];
+        }
+        return [];
     }
 
     function append(parts, complete) {

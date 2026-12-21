@@ -100,6 +100,7 @@ export function createRenderDependencies(input = {}) {
         morphdom: input.morphdom || null,
         pretextBridge: input.pretextBridge || null,
         flowlockProtocol: input.flowlockProtocol || null,
+        contextContinuityCoordinator: input.contextContinuityCoordinator || null,
     };
     return Object.freeze(closure);
 }
