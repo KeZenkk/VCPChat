@@ -35,6 +35,8 @@ let settingsManagerRef = null;
 let activeWorkspaceId = null;
 // {{VCPChatWorkSpace}} 系统提示占位符的行为设置（settings.workspacePromptSettings）。
 let promptSettings = normalizePromptSettings(null);
+// 手动重建工作区索引的单调代数：供话题级目录树冻结快照在用户显式刷新时自动失效。
+let rebuildGeneration = 0;
 let settingsListener = null;
 let externalSettingsListener = null;
 
@@ -56,6 +58,10 @@ function applySettings(settings) {
 
 function getPromptSettings() {
     return { ...promptSettings };
+}
+
+function getRebuildGeneration() {
+    return rebuildGeneration;
 }
 
 /** 展开文本中的 {{VCPChatWorkSpace}} / {{VCPChatWorkSpace:文件夹名}}；无占位符时原样返回。 */
@@ -167,7 +173,9 @@ function initialize({ settingsManager, logger = console, ipcMain: injectedIpcMai
 
     ipcMain.handle('workspaces:rebuild', async (event, workspaceId = null) => {
         try {
-            return { success: true, workspaces: await workspaceIndex.rebuild(workspaceId || null) };
+            const workspaces = await workspaceIndex.rebuild(workspaceId || null);
+            rebuildGeneration += 1;
+            return { success: true, workspaces, rebuildGeneration };
         } catch (error) {
             return { success: false, error: error.message };
         }
@@ -290,6 +298,7 @@ const workspaceService = Object.freeze({
     getActiveWorkspaceId,
     resolveFile: resolveWorkspaceFile,
     getPromptSettings,
+    getRebuildGeneration,
     expandPlaceholders,
 });
 

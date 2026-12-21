@@ -2204,6 +2204,7 @@ if (!gotTheLock) {
                 workspaces: workspaceHandlers.workspaceService.list(),
                 activeWorkspaceId: workspaceHandlers.getActiveWorkspaceId(),
                 promptSettings: workspaceHandlers.getPromptSettings(),
+                workspaceRebuildGeneration: workspaceHandlers.getRebuildGeneration?.() ?? 0,
             }),
             rules: () => tavernHandlers.readStore(),
         });

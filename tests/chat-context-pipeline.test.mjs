@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import engine from '../modules/tavernRulesEngine.js';
-import { assembleRequestMessages } from '../modules/chat/chatContextPipeline.js';
+import { assembleRequestMessages, invalidateWorkspacePromptSnapshot } from '../modules/chat/chatContextPipeline.js';
 import { createSingleChatRequestOrchestrator } from '../modules/chat/singleChatRequestOrchestrator.js';
 
 const context = { agentId: 'a', topicId: 't' };
@@ -205,4 +205,171 @@ test('request-local media reuse preserves every outbound part and excludes live 
     const retried = await run();
     assert.equal(attempts, 2);
     assert.equal(retried.find(m => m.role === 'user').content.filter(p => p.image_url).length, 2);
+});
+
+test('workspace prompt snapshot freezes per topic across fileCount churn and invalidates on switch/settings/rebuild/compaction', async () => {
+    let treeSeq = 0;
+    let expandCalls = 0;
+    let currentSnapshot = {
+        success: true,
+        rules: [],
+        activeWorkspaceId: 'ws-1',
+        promptSettings: { enabled: true, maxChars: 20000, maxDepth: 6 },
+        workspaceRebuildGeneration: 0,
+        workspaces: [
+            { id: 'ws-1', alias: 'toolbox', path: 'C:\\ws\\toolbox', enabled: true, fileCount: 21850 },
+            { id: 'ws-2', alias: 'chat', path: 'C:\\ws\\chat', enabled: true, fileCount: 814 },
+        ],
+    };
+    const agentConfig = {
+        name: 'Mingyue',
+        systemPrompt: 'Agent {{AgentName}}\n{{VCPChatWorkSpace}}',
+        agentDataPath: 'H:\\Agents\\m',
+        topics: [
+            { id: 'topic-a', createdAt: '2026-12-21T02:21:00' },
+            { id: 'topic-b', createdAt: '2026-12-21T03:00:00' },
+        ],
+    };
+    const electronAPI = {
+        resolveConversationContext: async () => structuredClone(currentSnapshot),
+        expandWorkspacePlaceholders: async text => {
+            expandCalls += 1;
+            const seq = ++treeSeq;
+            const active = currentSnapshot.workspaces.find(w => w.id === currentSnapshot.activeWorkspaceId);
+            return {
+                success: true,
+                text: text.replaceAll('{{VCPChatWorkSpace}}', `TREE#${seq}:${active?.alias}:${active?.fileCount}`),
+            };
+        },
+    };
+
+    const run = (topicId, history, extra = {}) => assembleRequestMessages({
+        electronAPI,
+        tavernEngine: engine,
+        agentConfig,
+        history,
+        context: { agentId: 'm', topicId },
+        ...extra,
+    });
+
+    // 1) 同话题首轮展开并冻结
+    const r1 = await run('topic-a', [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]);
+    assert.equal(expandCalls, 1);
+    assert.match(r1.messagesForVCP[0].content, /TREE#1:toolbox:21850/);
+
+    // 2) 磁盘文件增删引起 fileCount 变化，同话题下 system[0] 保持 100% 字节冻结
+    currentSnapshot.workspaces[0].fileCount = 21859;
+    const r2 = await run('topic-a', [
+        { id: 'u1', role: 'user', content: 'hi', timestamp: 1 },
+        { id: 'a1', role: 'assistant', content: 'ok', timestamp: 2 },
+        { id: 'u2', role: 'user', content: 'next', timestamp: 3 },
+    ]);
+    assert.equal(expandCalls, 1, '同话题内 fileCount 抖动不得触发重新展开');
+    assert.equal(r2.messagesForVCP[0].content, r1.messagesForVCP[0].content);
+
+    // 3) 切换话题独立展开，切回原话题仍命中原冻结快照
+    const rb = await run('topic-b', [{ id: 'ub1', role: 'user', content: 'b', timestamp: 4 }]);
+    assert.equal(expandCalls, 2);
+    assert.match(rb.messagesForVCP[0].content, /TREE#2:toolbox:21859/);
+    const r2Again = await run('topic-a', [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]);
+    assert.equal(expandCalls, 2);
+    assert.equal(r2Again.messagesForVCP[0].content, r1.messagesForVCP[0].content);
+
+    // 4) 切换活动工作区自动失效
+    currentSnapshot.activeWorkspaceId = 'ws-2';
+    const r3 = await run('topic-a', [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]);
+    assert.equal(expandCalls, 3);
+    assert.match(r3.messagesForVCP[0].content, /TREE#3:chat:814/);
+
+    // 5) 修改展开设置自动失效
+    currentSnapshot.promptSettings = { enabled: true, maxChars: 12000, maxDepth: 4 };
+    const r4 = await run('topic-a', [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]);
+    assert.equal(expandCalls, 4);
+    assert.match(r4.messagesForVCP[0].content, /TREE#4:chat:814/);
+
+    // 6) 手动触发工作区索引重建（workspaceRebuildGeneration 递增）自动失效
+    currentSnapshot.workspaceRebuildGeneration = 1;
+    currentSnapshot.workspaces[1].fileCount = 820;
+    const r5 = await run('topic-a', [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]);
+    assert.equal(expandCalls, 5);
+    assert.match(r5.messagesForVCP[0].content, /TREE#5:chat:820/);
+
+    // 7) 话题压缩写入新 checkpoint 锚点时自动失效刷新
+    const checkpoint = {
+        id: 'cp-1',
+        role: 'user',
+        content: 'summary',
+        timestamp: 50,
+        contextCompaction: { kind: 'vchat-context-checkpoint', version: 1, checkpoint: 'summary-v1' },
+    };
+    currentSnapshot.workspaces[1].fileCount = 830;
+    const r6 = await run('topic-a', [checkpoint, { id: 'u3', role: 'user', content: 'after', timestamp: 51 }]);
+    assert.equal(expandCalls, 6);
+    assert.match(r6.messagesForVCP[0].content, /TREE#6:chat:830/);
+
+    // 压缩后的后续轮次在同一 checkpoint 锚点下再次保持冻结
+    currentSnapshot.workspaces[1].fileCount = 835;
+    const r6Frozen = await run('topic-a', [checkpoint, { id: 'u3', role: 'user', content: 'after', timestamp: 51 }]);
+    assert.equal(expandCalls, 6);
+    assert.equal(r6Frozen.messagesForVCP[0].content, r6.messagesForVCP[0].content);
+
+    // 8) 显式 invalidateWorkspacePromptSnapshot 与 freezeWorkspaceSnapshot: false 立即生效
+    assert.equal(invalidateWorkspacePromptSnapshot(electronAPI, { agentId: 'm', topicId: 'topic-a' }), 1);
+    const r7 = await run('topic-a', [checkpoint, { id: 'u3', role: 'user', content: 'after', timestamp: 51 }]);
+    assert.equal(expandCalls, 7);
+    assert.match(r7.messagesForVCP[0].content, /TREE#7:chat:835/);
+
+    const rBypass = await run('topic-a', [checkpoint], { freezeWorkspaceSnapshot: false });
+    assert.equal(expandCalls, 8);
+    assert.match(rBypass.messagesForVCP[0].content, /TREE#8:chat:835/);
+});
+
+test('workspace prompt snapshot never caches transient failure/fallback and evicts LRU beyond 64 topics', async () => {
+    let calls = 0;
+    const snapshot = {
+        success: true,
+        rules: [],
+        activeWorkspaceId: 'ws-1',
+        promptSettings: { enabled: true, maxChars: 20000, maxDepth: 6 },
+        workspaces: [{ id: 'ws-1', alias: 'demo', path: 'C:\\ws\\demo', enabled: true }],
+    };
+    const agentConfig = { name: 'Kerr', systemPrompt: '{{VCPChatWorkSpace}}' };
+    const electronAPI = {
+        resolveConversationContext: async () => snapshot,
+        expandWorkspacePlaceholders: async text => {
+            calls += 1;
+            if (calls === 1) return { success: false, error: 'busy' };
+            if (calls === 2) {
+                return { success: true, text: text.replaceAll('{{VCPChatWorkSpace}}', '[VCPChat 工作区 demo 索引不可用: scanning]') };
+            }
+            return { success: true, text: text.replaceAll('{{VCPChatWorkSpace}}', `OK#${calls}`) };
+        },
+    };
+
+    const runTopic = topicId => assembleRequestMessages({
+        electronAPI,
+        agentConfig,
+        history: [],
+        context: { agentId: 'a', topicId },
+    });
+
+    // 失败与瞬态索引不可用不得污染缓存
+    const failRes = await runTopic('t-transient');
+    assert.match(failRes.messagesForVCP[0].content, /\{\{VCPChatWorkSpace\}\}/);
+    const unavailableRes = await runTopic('t-transient');
+    assert.match(unavailableRes.messagesForVCP[0].content, /索引不可用: scanning/);
+    const okRes = await runTopic('t-transient');
+    assert.match(okRes.messagesForVCP[0].content, /OK#3/);
+    const hitRes = await runTopic('t-transient');
+    assert.equal(calls, 3, '恢复正常展开后才开始命中缓存');
+    assert.equal(hitRes.messagesForVCP[0].content, okRes.messagesForVCP[0].content);
+
+    // 超过 64 个话题后最旧条目按 LRU 淘汰
+    for (let i = 0; i < 64; i += 1) {
+        await runTopic(`t-lru-${i}`);
+    }
+    assert.equal(calls, 3 + 64);
+    const evicted = await runTopic('t-transient');
+    assert.equal(calls, 3 + 64 + 1, '第 65 个话题写入后最旧话题应被 LRU 淘汰并重新展开');
+    assert.match(evicted.messagesForVCP[0].content, /OK#68/);
 });

@@ -405,14 +405,150 @@ function applyContextRules(messages, rules, engine) {
 
 // {{VCPChatWorkSpace}} / {{VCPChatWorkSpace:文件夹名}}：由主进程按工作区索引展开为目录树。
 // 无占位符时不发 IPC；展开失败保留原文，不阻断发送。
+// 为避免同话题内文件增删导致已索引文件数/目录树抖动击穿 system[0] 前缀缓存，
+// 在携带工作区快照元数据时按话题 + 工作区配置 + 展开设置 + 压缩锚点 + 手动刷新代际做有界冻结。
 const WORKSPACE_PLACEHOLDER_HINT = '{{VCPChatWorkSpace';
+const WORKSPACE_SNAPSHOT_CACHE_LIMIT = 64;
+const TRANSIENT_WORKSPACE_FALLBACK_RE = /\[VCPChat 工作区(?:服务未就绪|展开失败:| [^\]]+ 索引不可用:)/;
+const workspaceSnapshotCaches = new WeakMap();
 
-async function expandWorkspacePlaceholdersInPrompt(electronAPI, text, snapshot = null) {
+function getWorkspaceSnapshotCache(electronAPI, { create = false } = {}) {
+    if (!electronAPI || (typeof electronAPI !== 'object' && typeof electronAPI !== 'function')) {
+        return null;
+    }
+    let cache = workspaceSnapshotCaches.get(electronAPI);
+    if (!cache && create) {
+        cache = new Map();
+        workspaceSnapshotCaches.set(electronAPI, cache);
+    }
+    return cache || null;
+}
+
+function hasWorkspaceSnapshotMetadata(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    return Array.isArray(snapshot.workspaces)
+        || (snapshot.promptSettings != null && typeof snapshot.promptSettings === 'object')
+        || Object.prototype.hasOwnProperty.call(snapshot, 'activeWorkspaceId')
+        || snapshot.workspaceRebuildGeneration != null;
+}
+
+function buildCompactionAnchorSignature(history) {
+    if (!Array.isArray(history) || history.length === 0) return 'none';
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        const msg = history[i];
+        if (!isContextCheckpoint(msg)) continue;
+        const cc = msg.contextCompaction || {};
+        const spans = Array.isArray(cc.shadowedSpans) ? cc.shadowedSpans.length : 0;
+        const body = typeof cc.checkpoint === 'string' ? cc.checkpoint : '';
+        const bodySig = `${body.length}:${body.slice(0, 32)}:${body.slice(-32)}`;
+        return `${msg.id || ''}|v${cc.version || 1}|${msg.timestamp || 0}|s${spans}|${bodySig}`;
+    }
+    return 'none';
+}
+
+function buildWorkspaceSnapshotFingerprint(text, snapshot, compactionAnchor = 'none') {
+    const activeWorkspaceId = typeof snapshot?.activeWorkspaceId === 'string'
+        ? snapshot.activeWorkspaceId
+        : null;
+    const rawSettings = snapshot?.promptSettings && typeof snapshot.promptSettings === 'object'
+        ? snapshot.promptSettings
+        : null;
+    const promptSettings = rawSettings
+        ? [
+            rawSettings.enabled !== false,
+            Number.isFinite(Number(rawSettings.maxChars)) ? Number(rawSettings.maxChars) : null,
+            Number.isFinite(Number(rawSettings.maxDepth)) ? Number(rawSettings.maxDepth) : null,
+        ]
+        : null;
+    // 故意仅抽取结构性工作区配置，忽略 fileCount / status 等随磁盘增删实时抖动的统计字段。
+    const workspaces = Array.isArray(snapshot?.workspaces)
+        ? snapshot.workspaces.map(ws => [
+            ws?.id || '',
+            ws?.alias || '',
+            ws?.path || '',
+            ws?.enabled !== false,
+        ])
+        : null;
+    const rebuildGen = Number.isFinite(Number(snapshot?.workspaceRebuildGeneration))
+        ? Number(snapshot.workspaceRebuildGeneration)
+        : 0;
+    return JSON.stringify([text, activeWorkspaceId, promptSettings, workspaces, rebuildGen, compactionAnchor]);
+}
+
+function buildWorkspaceTopicCacheKey(context) {
+    const agentId = typeof context?.agentId === 'string' ? context.agentId.trim() : '';
+    const topicId = typeof context?.topicId === 'string' ? context.topicId.trim() : '';
+    if (!agentId || !topicId) return null;
+    return `${agentId}::${topicId}`;
+}
+
+function invalidateWorkspacePromptSnapshot(electronAPI, { agentId, topicId } = {}) {
+    const cache = getWorkspaceSnapshotCache(electronAPI, { create: false });
+    if (!cache) return 0;
+    if (agentId && topicId) {
+        return cache.delete(`${String(agentId).trim()}::${String(topicId).trim()}`) ? 1 : 0;
+    }
+    if (agentId) {
+        const prefix = `${String(agentId).trim()}::`;
+        let removed = 0;
+        for (const key of [...cache.keys()]) {
+            if (key.startsWith(prefix)) {
+                cache.delete(key);
+                removed += 1;
+            }
+        }
+        return removed;
+    }
+    const size = cache.size;
+    cache.clear();
+    return size;
+}
+
+function isCacheableWorkspaceExpansion(expandedText) {
+    return typeof expandedText === 'string' && !TRANSIENT_WORKSPACE_FALLBACK_RE.test(expandedText);
+}
+
+async function expandWorkspacePlaceholdersInPrompt(electronAPI, text, snapshot = null, freezeOptions = null) {
     if (typeof text !== 'string' || !text.includes(WORKSPACE_PLACEHOLDER_HINT)) return text;
     if (typeof electronAPI?.expandWorkspacePlaceholders !== 'function') return text;
+
+    const topicKey = typeof freezeOptions?.topicKey === 'string' && freezeOptions.topicKey
+        ? freezeOptions.topicKey
+        : null;
+    const shouldFreeze = Boolean(
+        topicKey
+        && freezeOptions?.freeze !== false
+        && (freezeOptions?.freeze === true || hasWorkspaceSnapshotMetadata(snapshot))
+    );
+    const cache = shouldFreeze ? getWorkspaceSnapshotCache(electronAPI, { create: true }) : null;
+    const fingerprint = shouldFreeze
+        ? buildWorkspaceSnapshotFingerprint(text, snapshot, freezeOptions?.compactionAnchor || 'none')
+        : null;
+
+    if (cache && fingerprint) {
+        const hit = cache.get(topicKey);
+        if (hit && hit.fingerprint === fingerprint) {
+            // 刷新 LRU 顺序
+            cache.delete(topicKey);
+            cache.set(topicKey, hit);
+            return hit.text;
+        }
+    }
+
     try {
         const result = await electronAPI.expandWorkspacePlaceholders(text, snapshot);
-        if (result?.success && typeof result.text === 'string') return result.text;
+        if (result?.success && typeof result.text === 'string') {
+            if (cache && fingerprint && isCacheableWorkspaceExpansion(result.text)) {
+                cache.delete(topicKey);
+                cache.set(topicKey, { fingerprint, text: result.text });
+                while (cache.size > WORKSPACE_SNAPSHOT_CACHE_LIMIT) {
+                    const oldestKey = cache.keys().next().value;
+                    if (oldestKey === undefined) break;
+                    cache.delete(oldestKey);
+                }
+            }
+            return result.text;
+        }
         console.warn('[SingleChatRequestOrchestrator] 工作区占位符展开失败，保留原文:', result?.error);
     } catch (error) {
         console.warn('[SingleChatRequestOrchestrator] 工作区占位符展开异常，保留原文:', error);
@@ -444,6 +580,7 @@ async function assembleRequestMessages({
     systemPromptAppend, systemPromptPrefix,
     transformMessageText = null, buildMessageContent = null,
     postProcessMessageContent = null, tavernRules = null,
+    freezeWorkspaceSnapshot,
 } = {}) {
     requireDependency(electronAPI, 'electronAPI');
     if (!Array.isArray(history)) throw new TypeError('Single chat history must be an array');
@@ -537,7 +674,12 @@ async function assembleRequestMessages({
         const systemPrompt = await expandWorkspacePlaceholdersInPrompt(
             electronAPI,
             applySystemRules(systemParts.join('\n\n'), rules, engine),
-            snapshot
+            snapshot,
+            {
+                topicKey: buildWorkspaceTopicCacheKey(context),
+                compactionAnchor: buildCompactionAnchorSignature(retainedHistory),
+                freeze: freezeWorkspaceSnapshot,
+            }
         );
         if (systemPrompt.trim()) {
             messages.unshift({ role: 'system', content: systemPrompt });
@@ -586,6 +728,7 @@ async function resolveRequestEmotionPrompt(api, agentId, agentConfig) {
 export {
     attachTimestampMetadata,
     expandWorkspacePlaceholdersInPrompt,
+    invalidateWorkspacePromptSnapshot,
     describeLiveReference,
     buildDefaultMessageContent,
     buildModelConfig,
