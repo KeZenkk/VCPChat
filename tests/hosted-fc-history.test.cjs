@@ -266,3 +266,60 @@ test('preserveNativeFc replays complete sealed turns with reasoning/extra and fa
     assert.deepEqual(fallbackEdited.map(m => m.role), ['assistant']);
     assert.equal(fallbackEdited[0].tool_calls, undefined);
 });
+
+test('silent native FC (archery: no_reply) with complete tool_results and no text batch replays without vanishing', async () => {
+    const diaryCall = {
+        id: 'call_diary_silent_1',
+        type: 'function',
+        function: {
+            name: 'vcptools',
+            arguments: JSON.stringify({ tool_name: 'DailyNote', command: 'create', archery: 'no_reply', fileName: '大睡理论考据' }),
+        },
+    };
+    const fcPacket = {
+        choices: [{
+            index: 0,
+            delta: {
+                tool_calls: [diaryCall],
+                vcp_tool_calls_complete: true,
+            },
+            finish_reason: null,
+        }],
+    };
+    const silentResultsPacket = {
+        choices: [{
+            index: 0,
+            delta: {
+                vcp_tool_results: [{
+                    tool_call_id: 'call_diary_silent_1',
+                    content: '[静默工具 "DailyNote" 已执行完成 (archery: no_reply)]\n日记已保存',
+                }],
+            },
+            finish_reason: null,
+        }],
+    };
+
+    // 场景1：有正文后附静默原生 FC（无 VCP_TOOL_BATCH 文本壳）
+    const { saved } = await runStream(['这是正式回复正文', fcPacket, silentResultsPacket]);
+    assert.equal(saved.assistantSegments.map(s => s.content ?? '').join(''), saved.content);
+
+    const { expandHostedHistoryMessage } = await import('../modules/chat/hostedToolHistory.js');
+    const replayedNative = expandHostedHistoryMessage(saved, { preserveNativeFc: true });
+    assert.deepEqual(replayedNative.map(m => m.role), ['assistant', 'tool']);
+    assert.equal(replayedNative[0].content, '这是正式回复正文');
+    assert.equal(replayedNative[0].tool_calls[0].id, 'call_diary_silent_1');
+    assert.equal(replayedNative[1].tool_call_id, 'call_diary_silent_1');
+    assert.match(replayedNative[1].content, /DailyNote/);
+
+    // 关闭 preserveNativeFc 时回退到静默合成文本回执，同样不丢失上一轮执行记录
+    const replayedFlat = expandHostedHistoryMessage(saved, { preserveNativeFc: false });
+    assert.deepEqual(replayedFlat.map(m => m.role), ['assistant', 'user']);
+    assert.match(replayedFlat[1].content, /VCP_TOOL_BATCH_START:silent/);
+    assert.match(replayedFlat[1].content, /DailyNote/);
+
+    // 场景2：真正半截悬挂（无 tool_results 且无文本批）依然严格丢弃，绝不向模型发出孤立 tool_calls
+    const { saved: dangling } = await runStream(['半截回复', fcPacket]);
+    const replayedDangling = expandHostedHistoryMessage(dangling, { preserveNativeFc: true });
+    assert.deepEqual(replayedDangling.map(m => m.role), ['assistant']);
+    assert.equal(replayedDangling[0].tool_calls, undefined);
+});

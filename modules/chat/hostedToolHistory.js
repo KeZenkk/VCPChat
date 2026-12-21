@@ -35,6 +35,28 @@ export function appendAssistantSegmentText(segments, text) {
             ...(extend && tail?.reasoning_content ? { reasoning_content: tail.reasoning_content } : {}),
         })] : [])];
 }
+function buildSilentNativeReceipt(toolCalls, pairedResults) {
+    const lines = pairedResults.map((item, index) => {
+        const call = toolCalls[index];
+        let label = call?.function?.name || 'tool';
+        try {
+            const parsed = JSON.parse(call?.function?.arguments || '{}');
+            if (typeof parsed?.tool_name === 'string' && parsed.tool_name.trim()) {
+                label = parsed.tool_name.trim();
+            }
+        } catch {
+            // Ignore malformed arguments and fall back to outer function name.
+        }
+        const text = typeof item.content === 'string'
+            ? item.content.trim()
+            : (Array.isArray(item.content)
+                ? item.content.map(part => (typeof part?.text === 'string' ? part.text.trim() : '')).filter(Boolean).join('\n').trim()
+                : '');
+        return text || `[静默工具 "${label}" 已执行完成]`;
+    });
+    return `<<<[VCP_TOOL_BATCH_START:silent]>>>\n${lines.join('\n\n')}\n<<<[VCP_TOOL_BATCH_END:silent]>>>`;
+}
+
 /** Storage remains one chat bubble; only this projection builds replayable turns. */
 export function splitHostedAssistantTurns(segments) {
     const turns = [];
@@ -44,7 +66,16 @@ export function splitHostedAssistantTurns(segments) {
     let pendingReasoning = '';
     let pendingResults = null;
     const flush = () => {
-        if (content.trim()) {
+        const pairedSilent = pending ? pairCompleteNativeResults(pending, pendingResults) : null;
+        if (pairedSilent) {
+            turns.push({
+                content,
+                tool_calls: pending,
+                receipt: buildSilentNativeReceipt(pending, pairedSilent),
+                ...(pendingReasoning ? { reasoning_content: pendingReasoning } : {}),
+                tool_results: pendingResults,
+            });
+        } else if (content.trim()) {
             turns.push({
                 content,
                 ...(proseReasoning ? { reasoning_content: proseReasoning } : {}),

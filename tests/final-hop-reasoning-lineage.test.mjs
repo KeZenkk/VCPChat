@@ -234,13 +234,14 @@ test('appendAssistantSegmentText preserves existing reasoning_content when exten
     assert.equal(extended[0].reasoning_content, '[Stravia · Ref · KeepMe]');
 });
 
-test('messageContextMenu regeneration matches chatContextPipeline [附加图片:] format and wires CCE envelope/candidate', async () => {
+test('messageContextMenu regeneration matches chatContextPipeline [附加图片:] format, wires CCE envelope/candidate, and clears stale single-hop reasoning on edit', async () => {
     const fs = await import('node:fs');
     const menuSrc = fs.readFileSync(new URL('../modules/renderer/messageContextMenu.js', import.meta.url), 'utf8');
     assert.match(menuSrc, /typeof effectiveType === 'string' && effectiveType\.startsWith\('image\/'\)[\s\S]{0,120}\[附加图片:/);
     assert.match(menuSrc, /cceCoordinator\.buildEnvelope\(/);
     assert.match(menuSrc, /cceCoordinator\.noteServerCandidate\?\.\(/);
     assert.match(menuSrc, /cceCoordinator\.confirmHistoryPersisted\?\.\(/);
+    assert.match(menuSrc, /delete editedEntry\.reasoning_content/);
 
     const { buildOutboundAnchors } = await import('../modules/chat/contextContinuityClient.js');
     const longMessages = Array.from({ length: 600 }, (_, i) => ({
@@ -251,4 +252,3 @@ test('messageContextMenu regeneration matches chatContextPipeline [附加图片:
     const anchors = buildOutboundAnchors(longMessages, { topicRef: 'agent:long' });
     assert.equal(anchors.length, 600, 'default maxAnchors should support >512 expanded tool-loop messages');
 });
-

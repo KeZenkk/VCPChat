@@ -37,8 +37,14 @@ export function createBrowserForgetStorage(prefix = 'vcp_cce_forget_v1:') {
     const mem = new Map();
     const getStore = () => {
         try {
-            if (typeof globalThis !== 'undefined' && globalThis.localStorage && typeof globalThis.localStorage.getItem === 'function' && typeof globalThis.localStorage.setItem === 'function') {
-                return globalThis.localStorage;
+            const candidate = typeof globalThis !== 'undefined' ? globalThis.localStorage : null;
+            if (
+                candidate
+                && typeof candidate.getItem === 'function'
+                && typeof candidate.setItem === 'function'
+                && typeof candidate.removeItem === 'function'
+            ) {
+                return candidate;
             }
         } catch { /* ignore restricted storage */ }
         return null;

@@ -345,47 +345,71 @@ test('VChat CCE: buildEnvelope 仅在显式合法 ragMode（非 auto）时注入
     assert.equal(eBad.ragMode, undefined);
 });
 
-test('VChat CCE: 长耗时流式工具轮（>180s 乃至 20 分钟）落盘确认仍正常签出 commitAck，无绑定陈旧候选仍按过期拒绝', () => {
-    let clock = 10_000;
+test('VChat CCE: 长工具轮（超 3 分钟 / 20 分钟）候选票据不因 180s 误过期丢失 commitAck', () => {
+    let clock = 1_700_100_000_000;
     const coord = createClientContextContinuityCoordinator({ now: () => clock });
     const topicRef = 'agent_long:topic_long';
+
+    // 1) 无服务端显式 expiresAt 时，默认回退 TTL=1800s，跑 10 分钟（600s）仍可确认提交
+    assert.equal(coord.noteServerCandidate({
+        topicRef,
+        candidateRef: 'cand_default_ttl',
+        turnRef: 'turn_long_1',
+        baseRevision: 0,
+    }), true);
+    clock += 600_000; // 10 分钟 > 旧 180s
+    const ack1 = coord.confirmHistoryPersisted({ topicRef, turnRef: 'turn_long_1', candidateRef: 'cand_default_ttl' });
+    assert.equal(ack1.hasCommitAck, true);
+    const env1 = coord.buildEnvelope({ topicRef, turnRef: 'turn_long_2', messages: [{ id: 'u1', role: 'user', content: 'hi' }] });
+    assert.equal(env1.commitAck?.candidateRef, 'cand_default_ttl');
+
+    // 2) 服务端透传 3600s 票据，跑 25 分钟（1500s）仍可正常提交；超过 3600s 才严格拦截
+    assert.equal(coord.noteServerCandidate({
+        topicRef,
+        candidateRef: 'cand_3600s',
+        turnRef: 'turn_long_2',
+        baseRevision: 1,
+        expiresAt: clock + 3_600_000,
+    }), true);
+    clock += 1_500_000; // 25 分钟
+    const ack2 = coord.confirmHistoryPersisted({ topicRef, turnRef: 'turn_long_2', candidateRef: 'cand_3600s' });
+    assert.equal(ack2.hasCommitAck, true);
+    const env2 = coord.buildEnvelope({ topicRef, turnRef: 'turn_long_3', messages: [{ id: 'u1', role: 'user', content: 'hi' }] });
+    assert.equal(env2.commitAck?.candidateRef, 'cand_3600s');
+
     assert.equal(coord.noteServerCandidate({
         topicRef,
         candidateRef: 'cand_long_20m',
-        turnRef: 'admission_long_1',
-        baseRevision: 0,
+        turnRef: 'turn_long_3',
+        baseRevision: 2,
         expiresAt: clock + 180_000,
     }), true);
-    clock += 1_200_000;
-    const ack = coord.confirmHistoryPersisted({
+    clock += 1_200_000; // 同 turnRef 活跃长流超过初始 180s（达 20 分钟）仍放行落盘确认
+    const ack3 = coord.confirmHistoryPersisted({
         topicRef,
-        turnRef: 'admission_long_1',
+        turnRef: 'turn_long_3',
         candidateRef: 'cand_long_20m',
-        committedAnchors: [{ messageId: 'u1', revision: 'r1' }, { messageId: 'admission_long_1', revision: 'r2' }],
+        committedAnchors: [{ messageId: 'u1', revision: 'r1' }, { messageId: 'turn_long_3', revision: 'r2' }],
     });
-    assert.equal(ack.committedRevision, 1);
-    assert.equal(ack.hasCommitAck, true);
-    const nextEnv = coord.buildEnvelope({
-        topicRef,
-        turnRef: 'admission_long_2',
-        messages: [{ id: 'u1', role: 'user', content: 'next' }],
-    });
-    assert.equal(nextEnv.commitAck?.candidateRef, 'cand_long_20m');
-    assert.equal(nextEnv.commitAck?.committedRevision, 1);
+    assert.equal(ack3.committedRevision, 3);
+    assert.equal(ack3.hasCommitAck, true);
+    const env3 = coord.buildEnvelope({ topicRef, turnRef: 'turn_long_4', messages: [{ id: 'u1', role: 'user', content: 'next' }] });
+    assert.equal(env3.commitAck?.candidateRef, 'cand_long_20m');
+    assert.equal(env3.commitAck?.committedRevision, 3);
 
-    // 未关联 turnRef 的过期悬空候选依然严格拒绝
+    // 3) 未关联 turnRef 的过期悬空候选依然严格拦截
     assert.equal(coord.noteServerCandidate({
         topicRef,
-        candidateRef: 'cand_stale',
+        candidateRef: 'cand_expired',
         turnRef: '',
-        baseRevision: 1,
+        baseRevision: 3,
         expiresAt: clock + 60_000,
     }), true);
     clock += 120_000;
-    const staleAck = coord.confirmHistoryPersisted({
+    const ackStale = coord.confirmHistoryPersisted({
         topicRef,
         turnRef: null,
         committedAnchors: [],
     });
-    assert.equal(staleAck.hasCommitAck, false);
+    assert.equal(ackStale.hasCommitAck, false);
 });

@@ -874,7 +874,8 @@ function toggleEditMode(messageItem, message) {
                         }
 
                         const previous = nextHistory[liveIndex];
-                        nextHistory[liveIndex] = {
+                        const contentChanged = newContent !== previous.content;
+                        const editedEntry = {
                             ...previous,
                             content: newContent,
                             ...(Array.isArray(previous.assistantSegments) ? {
@@ -882,6 +883,10 @@ function toggleEditMode(messageItem, message) {
                             } : {}),
                             updatedAt
                         };
+                        if (contentChanged && 'reasoning_content' in editedEntry) {
+                            delete editedEntry.reasoning_content;
+                        }
+                        nextHistory[liveIndex] = editedEntry;
                         return nextHistory;
                     });
                     committedHistory = [...commit.history];
@@ -1678,6 +1683,17 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
                 if (isForActiveChat) {
                     mainRefs.currentChatHistoryRef.set(finalHistory);
                     contextMenuDependencies.renderMessage(assistantMessage, false, true, null, { allowAutoMermaidRepair: true });
+                }
+                if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettingsVal)) {
+                    cceCoordinator.confirmHistoryPersisted?.({
+                        topicRef: cceTopicRef,
+                        branchRef: dispatchContext.branchRef || 'main',
+                        turnRef: regenerationThinkingMessage.id,
+                        committedAnchors: buildOutboundAnchors(
+                            finalHistory.filter(m => m && m.isThinking !== true),
+                            { topicRef: cceTopicRef },
+                        ),
+                    });
                 }
             }
             if (isForActiveChat) {
