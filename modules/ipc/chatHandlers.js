@@ -12,8 +12,7 @@ const {
     rememberAttachmentDirectory
 } = require('../services/attachmentDialogState');
 const topicTitleManager = require('../../Groupmodules/topicTitleManager');
-const { beginTrajectoryCall, clearTrajectoryOf, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
-const { trackReplayUsage } = require('./trackReplayUsage');
+const { beginTrajectoryCall, clearTrajectoryOf, trackReplayUsage, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
 const { observeAgentMood, teeCall } = require('../agentMood');
 const { HistoryMutationQueue, conversationKey } = require('../services/historyMutationQueue');
 const workspaceHandlers = require('./workspaceHandlers');

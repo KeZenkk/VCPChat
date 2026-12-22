@@ -1,5 +1,5 @@
 import test from 'node:test';
-import usageTracker from '../modules/ipc/trackReplayUsage.js';
+import usageTracker from '../modules/modelTrajectory.js';
 import {createStreamSession} from '../modules/chat/streamSession.js';
 import {computeContextPressureSnapshot} from '../modules/renderer/composerContextPressure.js';
 import assert from 'node:assert/strict';

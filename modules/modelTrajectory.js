@@ -198,6 +198,19 @@ function messageText(message) {
 const finiteOrUndefined = value => (value === undefined || value === null || !Number.isFinite(Number(value)) ? undefined : Number(value));
 
 /** OpenAI / Anthropic / DeepSeek 几种用量写法 → { inputTokens, outputTokens, totalTokens, cachedInputTokens?, reasoningTokens? }。 */
+// The first input anchors the saved prefix. Later samples already include part of this reply.
+function trackReplayUsage(first, raw, hosted, inject) {
+    if (!raw || raw.estimated === true) return first;
+    const sample = normalizeUsage(raw);
+    if (!(sample?.inputTokens > 0)) return first;
+    if (!first) return hosted ? { ...sample, toolReplay: inject === false ? 'summary' : 'full' } : sample;
+    return {
+        ...first,
+        lastInputTokens: sample.inputTokens,
+        peakInputTokens: Math.max(first.peakInputTokens ?? first.inputTokens, sample.inputTokens),
+    };
+}
+
 function normalizeUsage(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const input = finiteOrUndefined(raw.prompt_tokens ?? raw.input_tokens);
@@ -1061,6 +1074,7 @@ module.exports = {
     sourceFromContext,
     normalizeMessage,
     normalizeUsage,
+    trackReplayUsage,
     estimateTokens,
     sanitizeFileKey,
     ownerFilePrefixes,
