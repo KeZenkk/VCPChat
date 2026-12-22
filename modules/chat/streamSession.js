@@ -76,7 +76,10 @@ export function createStreamSession(request = {}) {
             if (Array.isArray(results) && results.length && state.assistantSegments?.length) {
                 const frozenResults = freeze(results
                     .filter(r => r && typeof r.tool_call_id === 'string' && r.tool_call_id)
-                    .map(r => freeze({ tool_call_id: r.tool_call_id, content: r.content })));
+                    .map(r => freeze({ tool_call_id: r.tool_call_id, content: r.content,
+                        ...(typeof r.archive_content === 'string' || Array.isArray(r.archive_content)
+                            ? { archive_content: r.archive_content } : {}),
+                    })));
                 if (frozenResults.length) {
                     const segs = [...state.assistantSegments];
                     let targetIdx = -1;

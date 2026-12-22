@@ -1,6 +1,7 @@
 import { effectiveContextHistory, isContextCheckpoint, prepareCompactionState } from './contextCompactionState.js';
 import { assembleRequestMessages, buildDefaultMessageContent, normalizeAgentContextWindowSize } from './chatContextPipeline.js';
 import { readCompactionResponse } from './contextCompactionStream.js';
+import { expandHostedHistoryMessage } from './hostedToolHistory.js';
 import { compactionSettings, buildCompactionMessages, createCheckpointMessage } from './contextCompactionPrompts.js';
 import { vcpChatUrl } from '../utils/vcpServerRoutes.mjs';
 
@@ -63,10 +64,27 @@ function estimateMessageTokens(message) {
     return estimateTextTokens(text) + callTokens + images * IMAGE_TOKEN_ESTIMATE;
 }
 
-function latestUsageAnchor(messages) {
+// Budget the same completed transactions that the next request will replay. Never count local archives twice.
+function replayMode(settings) {
+    if (settings?.enableVcpToolInjection === false) return 'summary';
+    if (settings?.enableVcpToolInjection === true) return 'full';
+    return undefined;
+}
+function hasHostedResults(message) {
+    return message?.role === 'assistant' && message.assistantSegments?.some?.(s => s?.tool_results?.length);
+}
+function projectedTokens(message, mode) {
+    if (!mode || !hasHostedResults(message)) return estimateMessageTokens(message);
+    const entries = expandHostedHistoryMessage(message, { preserveNativeFc: true, summariesOnly: mode === 'summary' });
+    return entries.reduce((n, row) => n + estimateMessageTokens(row), 0);
+}
+function latestUsageAnchor(messages, mode) {
+    const firstHosted = mode ? messages.findIndex(hasHostedResults) : -1;
     for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
         const usage = message?.role === 'assistant' ? message.contextUsage : undefined;
+        // Old full-replay counters cannot anchor a slim projection (or the reverse).
+        if (firstHosted >= 0 && index > firstHosted && usage?.toolReplay !== mode) continue;
         if (Number.isFinite(usage?.inputTokens) && usage.inputTokens > 0) {
             const prefixEstimate = Number.isFinite(usage.prefixEstimate) && usage.prefixEstimate >= 0
                 ? usage.prefixEstimate : undefined;
@@ -81,10 +99,10 @@ function latestUsageAnchor(messages) {
  * provider usage so later edits or deletions of those messages can be applied
  * to the provider count.
  */
-export function estimateHistoryPrefixTokens(history, index) {
+export function estimateHistoryPrefixTokens(history, index, mode) {
     if (!Array.isArray(history) || index <= 0) return 0;
     return effectiveContextHistory(history.slice(0, index))
-        .reduce((total, message) => total + estimateMessageTokens(message), 0);
+        .reduce((total, message) => total + projectedTokens(message, mode), 0);
 }
 
 /**
@@ -114,10 +132,11 @@ export function providerUsageAnchor(usage, history, index) {
  * edited or deleted since then are re-estimated instead of trusting the stale
  * provider count.
  */
-export function measureContextTokens(history, systemPrompt = '') {
+export function measureContextTokens(history, systemPrompt = '', settings) {
     const messages = effectiveContextHistory(history);
-    const anchor = latestUsageAnchor(messages);
-    const estimates = messages.map(estimateMessageTokens);
+    const mode = replayMode(settings);
+    const anchor = latestUsageAnchor(messages, mode);
+    const estimates = messages.map(message => projectedTokens(message, mode));
     const sum = list => list.reduce((total, value) => total + value, 0);
     if (!anchor) {
         const fixed = estimateTextTokens(systemPrompt);
@@ -149,12 +168,12 @@ export function estimateContextTokens(history, systemPrompt = '') {
 }
 
 /** True when compaction is both needed and able to bring the context under `limit`. */
-export function contextExceedsCompactableBudget(history, systemPrompt, limit) {
-    const { total, fixed } = measureContextTokens(history, systemPrompt);
+export function contextExceedsCompactableBudget(history, systemPrompt, limit, settings) {
+    const { total, fixed } = measureContextTokens(history, systemPrompt, settings);
     return fixed < limit && total >= limit;
 }
 
-export function shouldCompactContext(history, agentConfig, pendingText = '') {
+export function shouldCompactContext(history, agentConfig, pendingText = '', settings) {
     const limit = Number(agentConfig?.contextTokenLimit);
     if (!Number.isFinite(limit) || limit <= 0) return false;
     const effective = effectiveContextHistory(history);
@@ -162,7 +181,7 @@ export function shouldCompactContext(history, agentConfig, pendingText = '') {
     // A checkpoint alone cannot be compressed endlessly when diary retention exceeds the budget.
     if (effective.length === 1 && effective[0].contextCompaction) return false;
     // 不可压缩的部分已超过阈值时压缩无济于事，否则每轮都会重新压缩；交给服务端裁剪兜底。
-    return contextExceedsCompactableBudget([...effective, { role: 'user', content: pendingText }], agentConfig.systemPrompt || '', limit * 0.85);
+    return contextExceedsCompactableBudget([...effective, { role: 'user', content: pendingText }], agentConfig.systemPrompt || '', limit * 0.85, settings);
 }
 
 /**
@@ -170,7 +189,7 @@ export function shouldCompactContext(history, agentConfig, pendingText = '') {
  * regenerate, heartbeat): refuse instead of sending a request the limit cannot hold.
  * Uses the same measurement as the compaction trigger.
  */
-export function assertContextWithinLimit(history, agentConfig, pendingText = '') {
+export function assertContextWithinLimit(history, agentConfig, pendingText = '', settings) {
     const limit = Number(agentConfig?.contextTokenLimit);
     if (!Number.isFinite(limit) || limit <= 0) return;
     const effective = effectiveContextHistory(history);
@@ -181,7 +200,7 @@ export function assertContextWithinLimit(history, agentConfig, pendingText = '')
     if (windowSize !== null) {
         messages = messages.slice(-windowSize).map(({ contextUsage, ...message }) => message);
     }
-    const { total } = measureContextTokens(messages, agentConfig.systemPrompt || '');
+    const { total } = measureContextTokens(messages, agentConfig.systemPrompt || '', settings);
     if (total > limit) {
         throw new Error(`当前上下文估算 ${total} token，超过上限 ${limit}；请先压缩上下文、缩短内容或调整上限。`);
     }
@@ -195,14 +214,14 @@ export function assertContextWithinLimit(history, agentConfig, pendingText = '')
  */
 export async function preflightContextSend({
     electronAPI, agentConfig, context, history, pendingMessage,
-    extraContextHistory = [], createRequestTextOptions, afterCompaction = false,
+    extraContextHistory = [], createRequestTextOptions, afterCompaction = false, settings,
 }) {
     const limit = Number(agentConfig?.contextTokenLimit);
     if (!Number.isFinite(limit) || limit <= 0) return { shouldCompact: false };
 
     const assemble = (messages, conversationSnapshot) => assembleRequestMessages({
         ...createRequestTextOptions?.(agentConfig, messages, pendingMessage.id),
-        electronAPI, agentConfig, context, history: messages, conversationSnapshot,
+        electronAPI, agentConfig, context, history: messages, conversationSnapshot, settings,
         currentUserMessageId: pendingMessage.id,
         buildMessageContent: args => buildDefaultMessageContent({ ...args, includeAttachmentFrames: false }),
     });
@@ -215,7 +234,7 @@ export async function preflightContextSend({
     const full = await assemble([...extraContextHistory, ...history, pendingMessage]);
     // A message window sends only part of the history, so the usage-anchored count of the whole topic does not apply.
     const measured = normalizeAgentContextWindowSize(agentConfig.contextMessageWindowSize) === null
-        ? measureContextTokens([...extraContextHistory, ...history, pendingMessage], agentConfig.systemPrompt || '')
+        ? measureContextTokens([...extraContextHistory, ...history, pendingMessage], agentConfig.systemPrompt || '', settings)
         : { source: 'estimate', total: 0, fixed: 0 };
     const anchored = measured.source === 'provider_usage';
     const tokens = Math.max(estimate(full), anchored ? measured.total : 0);

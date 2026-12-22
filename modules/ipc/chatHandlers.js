@@ -12,7 +12,8 @@ const {
     rememberAttachmentDirectory
 } = require('../services/attachmentDialogState');
 const topicTitleManager = require('../../Groupmodules/topicTitleManager');
-const { beginTrajectoryCall, clearTrajectoryOf, normalizeUsage, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
+const { beginTrajectoryCall, clearTrajectoryOf, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
+const { trackReplayUsage } = require('./trackReplayUsage');
 const { observeAgentMood, teeCall } = require('../agentMood');
 const { HistoryMutationQueue, conversationKey } = require('../services/historyMutationQueue');
 const workspaceHandlers = require('./workspaceHandlers');
@@ -1950,7 +1951,7 @@ function initialize(mainWindow, context) {
                                         if (responseError) throw responseError;
                                         observeSleep?.(parsedChunk.choices?.[0]?.delta?.content);
                                         trajectoryCall.chunk(parsedChunk);
-                                        firstUsage = firstUsage || normalizeUsage(parsedChunk?.usage);
+                                        firstUsage = trackReplayUsage(firstUsage, parsedChunk?.usage, context?.hostedNativeFc, settings.enableVcpToolInjection);
                                         const dataPayload = { type: 'data', chunk: parsedChunk, messageId: messageId, context };
                                         sendStreamPayload(dataPayload);
                                     } catch (e) {

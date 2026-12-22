@@ -574,7 +574,7 @@ export function selectAgentContextHistory(history, agentConfig) {
 
 // The entry point is intentionally mode-independent: intent chooses history, not prompt bytes.
 async function assembleRequestMessages({
-    electronAPI, tavernEngine = null, agentConfig = {}, history,
+    electronAPI, tavernEngine = null, agentConfig = {}, history, settings,
     context = {}, currentUserMessageId, currentUserMessage = null,
     temporaryPrompt, conversationSnapshot,
     systemPromptAppend, systemPromptPrefix,
@@ -601,7 +601,7 @@ async function assembleRequestMessages({
     const hostedNativeFc = fcRule ? (fcRule.functionDescription || true) : false;
     const outboundHistory = retainedHistory.flatMap(message => expandHostedHistoryMessage(
         message,
-        hostedNativeFc ? { preserveNativeFc: true } : undefined,
+        { preserveNativeFc: Boolean(hostedNativeFc), summariesOnly: settings?.enableVcpToolInjection === false },
     ));
     const effectiveHistory = hasTemporaryPrompt ? [...outboundHistory, currentUserMessage] : outboundHistory;
         const engine = resolveTavernEngine(tavernEngine);
