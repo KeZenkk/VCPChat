@@ -61,12 +61,23 @@ function loadFlowlockIntegration({
         'utf8'
     );
     // Keep the production URL expression intact; only route loading to the host realm.
+    const allowedModules = new Map([
+        [
+            new URL('modules/chat/chatContextPipeline.js', baseURI).href,
+            path.resolve(__dirname, '../modules/chat/chatContextPipeline.js'),
+        ],
+        [
+            new URL('modules/chat/contextContinuityClient.js', baseURI).href,
+            path.resolve(__dirname, '../modules/chat/contextContinuityClient.js'),
+        ],
+    ]);
     context.loadPipeline = specifier => {
-        assert.equal(specifier, new URL('modules/chat/chatContextPipeline.js', baseURI).href);
+        const localPath = allowedModules.get(specifier);
+        assert.ok(localPath, `unexpected dynamic import specifier: ${specifier}`);
         onImport(specifier);
-        return import(require('node:url').pathToFileURL(path.resolve(__dirname, '../modules/chat/chatContextPipeline.js')).href);
+        return import(require('node:url').pathToFileURL(localPath).href);
     };
-    assert.equal((source.match(/\bimport\(/g) || []).length, 1);
+    assert.equal((source.match(/\bimport\(/g) || []).length, 2);
     vm.runInContext(source.replace(/\bimport\(/g, 'loadPipeline('), context, {
         filename: new URL('Flowlockmodules/flowlock-integration.js', baseURI).href
     });
@@ -147,8 +158,11 @@ test('Flowlock anchors pipeline imports to the document across installation path
             onSend: () => {}
         });
         await run();
-        assert.deepEqual(imports, [new URL('modules/chat/chatContextPipeline.js', baseURI).href]);
-        assert.ok(!imports[0].includes('/Flowlockmodules/modules/'));
+        assert.deepEqual(imports, [
+            new URL('modules/chat/chatContextPipeline.js', baseURI).href,
+            new URL('modules/chat/contextContinuityClient.js', baseURI).href,
+        ]);
+        assert.ok(imports.every(specifier => !specifier.includes('/Flowlockmodules/modules/')));
     }
 });
 

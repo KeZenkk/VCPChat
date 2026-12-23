@@ -6,7 +6,7 @@ import {
 } from './chat/singleChatRequestOrchestrator.js';
 import { equalHistoryJson } from './chat/historyJsonEquality.js';
 import { publishConversationSelection } from './ui-system/sources/conversation-current.js';
-import { createContextCompactionService, shouldCompactContext, contextExceedsCompactableBudget, preflightContextSend, assertContextWithinLimit, providerUsageAnchor } from './chat/contextCompactionService.js';
+import { createContextCompactionService, isCompactionEnabled, shouldCompactContext, contextExceedsCompactableBudget, estimateContextTokens, preflightContextSend, assertContextWithinLimit, providerUsageAnchor } from './chat/contextCompactionService.js';
 import { effectiveContextHistory, isContextCheckpoint, summarizeCompactionInput } from './chat/contextCompactionState.js';
 import {
     ensureAttachmentClientEditUid,
@@ -14,6 +14,7 @@ import {
     reconcileAttachmentsOrder,
     seedAndReconcileMessageAttachments,
 } from './renderer/attachmentSortable.js';
+import { hasHostedFcActivity, planV2Compaction } from './chat/forgeCompaction/index.js';
 import {
     buildOutboundAnchors,
     createBrowserForgetStorage,
@@ -220,7 +221,7 @@ export const chatManager = (() => {
             || /^sidechat_[0-9]+_[0-9a-f]+$/.test(context.topicId)
             || typeof electronAPI.setToolLoopCompressionReady !== 'function') return;
         let needed = false;
-        if (globalSettingsRef.get().enableContextCompaction === true) {
+        if (isCompactionEnabled(globalSettingsRef.get())) {
             const selected = currentSelectedItemRef.get();
             const visible = selected?.id === context.agentId && selected.type === 'agent'
                 && currentTopicIdRef.get() === context.topicId;
@@ -232,7 +233,9 @@ export const chatManager = (() => {
             const limit = Number(config?.contextTokenLimit);
             if (Array.isArray(history) && Number.isFinite(limit) && limit > 0) {
                 const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
-                needed = contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit);
+                const rawTokens = estimateContextTokens([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', { forgeProjection: false });
+                needed = rawTokens >= limit
+                    && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit, { forgeProjection: false });
             }
         }
         if (isStreamActive() && !streamCompactionRequests.has(messageId)) {
@@ -250,7 +253,7 @@ export const chatManager = (() => {
         const canRelay = Boolean(context.admissionToken
             && typeof electronAPI.topicAdmissionRelay === 'function'
             && typeof electronAPI.topicAdmissionList === 'function');
-        const compressionEnabled = globalSettingsRef.get().enableContextCompaction === true;
+        const compressionEnabled = isCompactionEnabled(globalSettingsRef.get());
         if (!canRelay && !compressionEnabled) return;
         const boundaryCheck = { cancelled: false };
         streamBoundaryChecks.set(messageId, boundaryCheck);
@@ -281,7 +284,7 @@ export const chatManager = (() => {
                     const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
                     const limit = Number(config?.contextTokenLimit);
                     needsCompression = Number.isFinite(limit) && limit > 0
-                        && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit);
+                        && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit, { forgeProjection: false });
                 }
             }
             if (!isStreamActive() || boundaryCheck.cancelled || streamCompactionRequests.has(messageId)
@@ -458,22 +461,90 @@ export const chatManager = (() => {
     async function prepareFlowlockContext({ agentId, topicId, history, agentConfig, prompt = '' }) {
         const scope = { itemId: agentId, itemType: 'agent', topicId };
         if (isContextCompacting(scope)) throw new Error('上下文正在压缩，心流心跳已挂起');
-        if (globalSettingsRef.get().enableContextCompaction === true
-            && shouldCompactContext(history, agentConfig, prompt, globalSettingsRef.get())) {
-            const result = await contextCompactionService.compact({
-                scope, history, settings: globalSettingsRef.get(),
-                onCommitted: async () => {
-                    const item = currentSelectedItemRef.get();
-                    if (item?.id === agentId && item.type === 'agent' && currentTopicIdRef.get() === topicId) {
-                        await syncHistoryFromFile(agentId, 'agent', topicId);
-                    }
-                },
+        const settings = globalSettingsRef.get();
+        if (isCompactionEnabled(settings)) {
+            const budgetTriggered = shouldCompactContext(history, agentConfig, prompt, { flowlock: true, settings });
+            const v2Plan = planV2Compaction(history, {
+                settings,
+                flowlock: true,
+                limit: Number(agentConfig?.contextTokenLimit) > 0 ? Number(agentConfig.contextTokenLimit) : 1_000_000,
+                noGainMemory: contextCompactionService?.noGainMemory,
             });
-            assertContextWithinLimit(result.history, agentConfig, prompt, globalSettingsRef.get());
-            return effectiveContextHistory(result.history);
+            if (v2Plan.action === 'compact' || budgetTriggered) {
+                const activeTrigger = v2Plan.action === 'compact' ? v2Plan.trigger : 'budget-auto';
+                try {
+                    const result = await contextCompactionService.compact({
+                        scope,
+                        history,
+                        settings,
+                        agentConfig,
+                        flowlock: true,
+                        trigger: activeTrigger,
+                        allowSkip: !budgetTriggered,
+                        resumeOnFailure: true,
+                        onCommitted: async () => {
+                            const item = currentSelectedItemRef.get();
+                            if (item?.id === agentId && item.type === 'agent' && currentTopicIdRef.get() === topicId) {
+                                await syncHistoryFromFile(agentId, 'agent', topicId);
+                            }
+                        },
+                    });
+                    const nextHistory = result?.history || history;
+                    assertContextWithinLimit(nextHistory, agentConfig, prompt, settings);
+                    return effectiveContextHistory(nextHistory);
+                } catch (error) {
+                    if (activeTrigger === 'flowlock-compact' && !budgetTriggered) {
+                        console.warn('[Flowlock] 阶段主动压缩失败，保留原历史继续心跳:', error);
+                    } else {
+                        // Only fail hard if the uncompacted context already exceeds the model's hard limit.
+                        assertContextWithinLimit(history, agentConfig, prompt, settings);
+                        console.warn('[Flowlock] 自动上下文压缩失败，仍在硬上限内，已降级保留原历史继续心跳:', error);
+                    }
+                }
+            }
+            assertContextWithinLimit(history, agentConfig, prompt, settings);
         }
-        if (globalSettingsRef.get().enableContextCompaction === true) assertContextWithinLimit(history, agentConfig, prompt, globalSettingsRef.get());
         return effectiveContextHistory(history);
+    }
+
+    async function maybeCompactIdleForgeStage({ agentId, topicId } = {}) {
+        const selected = currentSelectedItemRef?.get?.();
+        const targetAgentId = agentId || (selected?.type === 'agent' ? selected.id : '');
+        const targetTopicId = topicId || currentTopicIdRef?.get?.();
+        if (disposed || !targetAgentId || !targetTopicId) return { skipped: true, reason: 'no-target' };
+        if (/^sidechat_[0-9]+_[0-9a-f]+$/.test(targetTopicId)) return { skipped: true, reason: 'sidechat' };
+        if (compactionFlowlock?.isAgentLocked?.(targetAgentId)) return { skipped: true, reason: 'flowlock-owned' };
+        const settings = globalSettingsRef?.get?.() || {};
+        if (!isCompactionEnabled(settings)) {
+            return { skipped: true, reason: 'disabled' };
+        }
+        const scope = { itemId: targetAgentId, itemType: 'agent', topicId: targetTopicId };
+        if (isContextCompacting(scope)) return { skipped: true, reason: 'busy' };
+        const agentConfig = await electronAPI.getAgentConfig(targetAgentId);
+        const history = await getHistory(targetAgentId, 'agent', targetTopicId);
+        if (!Array.isArray(history) || !history.length) return { skipped: true, reason: 'empty' };
+        const limit = Number(agentConfig?.contextTokenLimit) > 0 ? Number(agentConfig.contextTokenLimit) : 1_000_000;
+        const plan = planV2Compaction(history, {
+            settings,
+            trigger: 'idle-todo-done',
+            limit,
+            noGainMemory: contextCompactionService?.noGainMemory,
+        });
+        if (plan.action !== 'compact') return { skipped: true, reason: plan.reason };
+        return contextCompactionService.compact({
+            scope,
+            history,
+            settings,
+            agentConfig,
+            trigger: 'idle-todo-done',
+            allowSkip: true,
+            onCommitted: async () => {
+                const current = currentSelectedItemRef?.get?.();
+                if (current?.id === targetAgentId && current.type === 'agent' && currentTopicIdRef?.get?.() === targetTopicId) {
+                    await syncHistoryFromFile(targetAgentId, 'agent', targetTopicId);
+                }
+            },
+        });
     }
 
     function currentCompactionScope() {
@@ -542,33 +613,47 @@ export const chatManager = (() => {
         const isCurrent = () => selectedRef.get()?.id === scope.itemId
             && selectedRef.get()?.type === scope.itemType && topicRef.get() === scope.topicId;
         if (!isCurrent()) throw new Error('当前话题已切换，请重新选择压缩楼层');
-        const result = await contextCompactionService.compact({
-            scope,
-            history: historyRef.get(),
-            settings: globalSettingsRef.get(),
-            throughMessageId: options.throughMessageId ?? null,
-            onCommitted: async (history, message) => {
-                if (!isCurrent()) return;
-                historyRef.set([...history]);
-                const node = await target?.renderMessage?.(message, options.throughMessageId != null);
-                if (isCurrent()) {
-                    orderRenderedHistory(node?.parentNode || elements.chatMessagesDiv, history);
-                    const fidelity = message?.contextCompaction?.fidelity;
-                    const continuity = message?.contextCompaction?.continuity;
-                    const missing = Number.isFinite(fidelity?.total) ? fidelity.total - fidelity.preserved : 0;
-                    const openDropped = Boolean(continuity?.applicable && continuity.windows > 0 && continuity.openIssuesDropped);
-                    if (missing > 0 || openDropped) {
-                        const detail = [
-                            missing > 0 ? `快照缺失 ${missing} 个历史标识符` : null,
-                            openDropped ? `旧快照 ${continuity.windows} 个未决项未再出现` : null,
-                        ].filter(Boolean).join('；');
-                        uiHelper?.showToastNotification?.(`上下文压缩完成，${detail}，展开压缩卡片查看明细`, 'warning');
-                    } else {
-                        uiHelper?.showToastNotification?.('上下文压缩完成', 'success');
+        const resolvedAgentConfig = options.agentConfig || selectedRef.get()?.config || selectedRef.get() || null;
+        let result;
+        try {
+            result = await contextCompactionService.compact({
+                scope,
+                history: historyRef.get(),
+                settings: globalSettingsRef.get(),
+                agentConfig: resolvedAgentConfig,
+                trigger: options.trigger || '',
+                ...(options.tier ? { tier: options.tier } : {}),
+                allowSkip: options.allowSkip === true,
+                throughMessageId: options.throughMessageId ?? null,
+                resumeOnFailure: true,
+                onCommitted: async (history, message) => {
+                    if (!isCurrent()) return;
+                    historyRef.set([...history]);
+                    const node = await target?.renderMessage?.(message, options.throughMessageId != null);
+                    if (isCurrent()) {
+                        orderRenderedHistory(node?.parentNode || elements.chatMessagesDiv, history);
+                        const fidelity = message?.contextCompaction?.fidelity;
+                        const continuity = message?.contextCompaction?.continuity;
+                        const missing = Number.isFinite(fidelity?.total) ? fidelity.total - fidelity.preserved : 0;
+                        const openDropped = Boolean(continuity?.applicable && continuity.windows > 0 && continuity.openIssuesDropped);
+                        if (missing > 0 || openDropped) {
+                            const detail = [
+                                missing > 0 ? `快照缺失 ${missing} 个历史标识符` : null,
+                                openDropped ? `旧快照 ${continuity.windows} 个未决项未再出现` : null,
+                            ].filter(Boolean).join('；');
+                            uiHelper?.showToastNotification?.(`上下文压缩完成，${detail}，展开压缩卡片查看明细`, 'warning');
+                        } else {
+                            uiHelper?.showToastNotification?.('上下文压缩完成', 'success');
+                        }
                     }
-                }
-            },
-        });
+                },
+            });
+        } catch (error) {
+            if (isCurrent() && options.suppressErrorToast !== true) {
+                uiHelper?.showToastNotification?.(`上下文压缩失败：${error?.message || error}`, 'error');
+            }
+            throw error;
+        }
         // 手动压缩只提交快照；发送前压缩由原发送流程继续。
         return result;
     }
@@ -2519,6 +2604,12 @@ export const chatManager = (() => {
         } finally {
             inFlightTopicSummaries.delete(summaryKey);
         }
+        void maybeCompactIdleForgeStage({
+            agentId: currentSelectedItem.id,
+            topicId: currentTopicId,
+        }).catch(error => {
+            console.warn('[ContextCompaction] Idle T1 stage fold skipped/failed:', error?.message || error);
+        });
     }
 
     function createRequestTextOptions(agentConfig, history, currentUserMessageId) {
@@ -2706,9 +2797,10 @@ export const chatManager = (() => {
         const getExtraContextHistory = () => typeof request?.conversation?.getContextHistory === 'function'
             ? (request.conversation.getContextHistory() || [])
             : (Array.isArray(request?.contextHistory) ? request.contextHistory : []);
-        if (!existingCheckpoint && globalSettings.enableContextCompaction === true) {
+        if (!existingCheckpoint && isCompactionEnabled(globalSettings)) {
             const preflight = afterCompaction => preflightContextSend({
-                electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction, settings: globalSettings,
+                electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction,
+                settings: globalSettings,
                 history: sendHistoryRef.get(), pendingMessage: userMessage,
                 extraContextHistory: getExtraContextHistory(),
             });
@@ -2725,9 +2817,21 @@ export const chatManager = (() => {
                             scope: { itemId: sendContext.agentId, itemType: sendContext.itemType, topicId: sendContext.topicId },
                             historyRef: sendHistoryRef, selectedRef: sendSelectedItemRef, topicRef: sendTopicIdRef,
                             renderTarget, allowPendingSend: true,
+                            agentConfig,
+                            trigger: hasHostedFcActivity(sendHistoryRef.get()) ? 'budget-auto' : '',
+                            allowSkip: true,
+                            suppressErrorToast: true,
                         });
                     } catch (error) {
-                        throw new Error(`自动压缩失败：${error.message}`, { cause: error });
+                        // P0 fallback: compaction failure must never block sending while the request
+                        // is still within the model's hard limit (or can be slimmed server-side).
+                        console.warn('[ChatManager] 自动压缩失败，已降级尝试直接发送:', error);
+                        if (isSendContextCurrent()) {
+                            uiHelper.showToastNotification(
+                                `自动压缩暂时不可用（${error?.message || error}），已降级尝试直接发送；如持续失败可检查压缩模型或临时关闭自动压缩`,
+                                'warning'
+                            );
+                        }
                     }
                     if (!isSendContextCurrent() || request?.signal?.aborted) return;
                     await preflight(true);
@@ -3787,6 +3891,7 @@ export const chatManager = (() => {
         hasActiveWork,
         cancelContextCompaction,
         prepareFlowlockContext,
+        maybeCompactIdleForgeStage,
         createRequestTextOptions,
         checkStreamContextBudget,
         prepareStreamCompressionReady,

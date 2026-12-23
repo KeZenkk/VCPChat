@@ -1,4 +1,27 @@
 import { collectToolBatchRanges } from '../renderer/toolBatchRegions.js';
+import { collectToolResultRanges, isToolResultHidden } from '../renderer/toolResultRegions.js';
+
+const BATCH_START_TS_RE = /<<<\[VCP_TOOL_BATCH_START:([^\]\r\n]+)\]>>>/u;
+
+function extractVisibleInkBlocks(receiptText) {
+    const raw = typeof receiptText === 'string' ? receiptText : '';
+    if (!raw) return { timestamp: '', blocks: [] };
+    const tsMatch = BATCH_START_TS_RE.exec(raw);
+    const timestamp = tsMatch ? tsMatch[1] : '';
+    const ranges = collectToolResultRanges(raw);
+    const blocks = [];
+    for (const range of ranges) {
+        const blockRaw = raw.slice(range.start, range.end);
+        if (!isToolResultHidden(blockRaw)) blocks.push(blockRaw);
+    }
+    return { timestamp, blocks };
+}
+
+function formatVisibleInkReceiptBatch(blocks, timestamp = '') {
+    if (!blocks.length) return '';
+    const tag = timestamp || 'ink';
+    return `<<<[VCP_TOOL_BATCH_START:${tag}]>>>\n\n${blocks.join('\n\n')}\n\n<<<[VCP_TOOL_BATCH_END:${tag}]>>>`;
+}
 
 const ROLE_START = /^\s*<<<\[ROLE_DIVIDE_USER\]>>>\s*/u;
 const ROLE_END = /^\s*<<<\[END_ROLE_DIVIDE_USER\]>>>[ \t]*(?:\r?\n|$)/u;
@@ -35,6 +58,16 @@ export function appendAssistantSegmentText(segments, text) {
             ...(extend && tail?.reasoning_content ? { reasoning_content: tail.reasoning_content } : {}),
         })] : [])];
 }
+const MAX_SILENT_RECEIPT_CHARS = 600;
+
+function clipSilentReceiptText(text, maxChars = MAX_SILENT_RECEIPT_CHARS) {
+    if (typeof text !== 'string' || text.length <= maxChars) return text;
+    let end = maxChars;
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
+    return `${text.slice(0, end)}…`;
+}
+
 function buildSilentNativeReceipt(toolCalls, pairedResults) {
     const lines = pairedResults.map((item, index) => {
         const call = toolCalls[index];
@@ -52,7 +85,7 @@ function buildSilentNativeReceipt(toolCalls, pairedResults) {
             : (Array.isArray(item.content)
                 ? item.content.map(part => (typeof part?.text === 'string' ? part.text.trim() : '')).filter(Boolean).join('\n').trim()
                 : '');
-        return text || `[静默工具 "${label}" 已执行完成]`;
+        return clipSilentReceiptText(text) || `[静默工具 "${label}" 已执行完成]`;
     });
     return `<<<[VCP_TOOL_BATCH_START:silent]>>>\n${lines.join('\n\n')}\n<<<[VCP_TOOL_BATCH_END:silent]>>>`;
 }
@@ -187,8 +220,52 @@ function statusReceipt(receipt, count) {
     return start + ' 已封存 ' + count + ' 条历史工具回执（非待执行指令）。' + stop;
 }
 
+function projectProseAndInkTurns(base, turns) {
+    const projected = [];
+    let hasAssistant = false;
+    let assistantParts = [];
+
+    const flushAssistant = ({ allowAttachmentOnly = false } = {}) => {
+        const combined = assistantParts.filter(Boolean).join('');
+        assistantParts = [];
+        if (combined.trim() || (allowAttachmentOnly && !hasAssistant && base.attachments?.length)) {
+            projected.push({
+                ...base,
+                content: combined,
+                ...(hasAssistant ? { attachments: [] } : {}),
+            });
+            hasAssistant = true;
+        }
+    };
+
+    for (const { content, receipt, tool_calls } of turns) {
+        if (typeof content === 'string' && content.trim()) {
+            assistantParts.push(content);
+        }
+        if (!tool_calls) continue;
+
+        const { timestamp, blocks } = extractVisibleInkBlocks(receipt);
+        if (blocks.length > 0) {
+            flushAssistant();
+            projected.push({
+                role: 'user',
+                content: formatVisibleInkReceiptBatch(blocks, timestamp),
+            });
+        }
+    }
+
+    flushAssistant({ allowAttachmentOnly: true });
+    if (!hasAssistant && base.attachments?.length) projected.unshift({ ...base, content: '' });
+    return projected;
+}
+
 /** Replay prose and sealed receipts; native call IDs replay only when intact & enabled. */
-export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNativeFc = false, summariesOnly = false } = {}) {
+export function expandHostedHistoryMessage(message, {
+    onSealedCalls,
+    preserveNativeFc = false,
+    summariesOnly = false,
+    omitOrdinaryToolHistory = false,
+} = {}) {
     if (message?.role !== 'assistant' || !Array.isArray(message.assistantSegments)) return [message];
     const { assistantSegments, ...base } = message;
     delete base.tool_calls;
@@ -197,9 +274,13 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
     delete base.reasoning_content;
     const flat = assistantSegments.map(segment => segment?.content ?? '').join('');
     if (typeof base.content === 'string' && flat !== base.content) return [base];
+    const turns = splitHostedAssistantTurns(assistantSegments);
+    if (omitOrdinaryToolHistory && !preserveNativeFc && !onSealedCalls) {
+        return projectProseAndInkTurns(base, turns);
+    }
     const projected = [];
     let hasAssistant = false;
-    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of splitHostedAssistantTurns(assistantSegments)) {
+    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of turns) {
         const nativeResults = preserveNativeFc && !onSealedCalls
             ? pairCompleteNativeResults(tool_calls, tool_results, { restoreArchive: true })
             : null;
@@ -236,7 +317,7 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
             projected.push({
                 ...base,
                 content,
-                ...(!onSealedCalls && !(summariesOnly && tool_calls) && reasoning_content ? { reasoning_content } : {}),
+                ...(preserveNativeFc && !onSealedCalls && !(summariesOnly && tool_calls) && reasoning_content ? { reasoning_content } : {}),
                 ...(hasAssistant ? { attachments: [] } : {}),
             });
             hasAssistant = true;

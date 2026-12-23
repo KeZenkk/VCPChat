@@ -111,9 +111,13 @@ test('request assembly replays real receipts without historical native calls and
     });
     assert.equal(retainedHistory.length, 2);
     assert.deepEqual(messagesForVCP.map(message => message.role),
-        ['assistant', 'user', 'assistant', 'user', 'assistant', 'user']);
-    assert.deepEqual(messagesForVCP.map(message => message.content[0].text),
-        ['A', receipt('one'), 'B', receipt('two'), 'C', 'next']);
+        ['assistant', 'user']);
+    const assistantText = messagesForVCP[0].content[0].text;
+    assert.equal(assistantText, 'ABC', 'ordinary hosted tool batches should be omitted while preserving original prose order');
+    assert.ok(!assistantText.includes('[历史工具行动'), 'must not inject assistant action summaries');
+    assert.ok(!assistantText.includes('[本轮工具调用摘要:]'), 'must not inject legacy batch summaries');
+    assert.ok(!assistantText.includes('<<<[VCP_TOOL_BATCH_START:'), 'must not embed raw batch protocol markers');
+    assert.equal(messagesForVCP[1].content[0].text, 'next');
     assert.ok(messagesForVCP.every(message => !message.tool_calls && !message.tool_call_id));
 });
 

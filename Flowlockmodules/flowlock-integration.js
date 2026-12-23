@@ -77,7 +77,10 @@ async function continueWritingForContext(params) {
     try {
         const result = await continueWritingForContextOwned({
             ...params, admissionToken: token,
-            onAdmissionDispatch: () => { dispatched = true; },
+            onAdmissionDispatch: () => {
+                dispatched = true;
+                params.onAdmissionDispatch?.();
+            },
         });
         if (result?.nonStreamingSaved) {
             const released = await api.topicAdmissionRelease(scope, token, { saved: true });
@@ -153,9 +156,11 @@ async function continueWritingForContextOwned(params) {
     temporaryPrompt = normalizeFlowlockHeartbeatPrompt(temporaryPrompt);
     // 此文件以 classic script 加载；显式锚定主页面，避免相对导入落到脚本目录。
     const { assembleRequestMessages } = await import(new URL('modules/chat/chatContextPipeline.js', document.baseURI).href);
+    const { formatTopicRef, isClientContextContinuityEnabled } = await import(new URL('modules/chat/contextContinuityClient.js', document.baseURI).href);
     const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
         electronAPI: chatAPI, agentConfig: agentConfig || {}, history: historyForVCP,
-        context: { agentId, topicId }, temporaryPrompt,
+        context: { agentId, topicId, flowlock: true }, temporaryPrompt,
+        settings: globalSettings,
     });
 
     const useStreaming = (agentConfig?.streamOutput !== false);
@@ -188,15 +193,30 @@ async function continueWritingForContextOwned(params) {
     const { selectedItem: currentSelectedItem, topicId: currentTopicId } = mainChatSnapshot();
     const isForCurrentView = currentSelectedItem?.id === agentId && currentTopicId === topicId;
 
+    const cceCoordinator = chatManagerProvider?.getContextContinuityCoordinator?.() || null;
+    const cceTopicRef = formatTopicRef(agentId, topicId);
+    let cceEnvelope = null;
+    if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettings)) {
+        cceEnvelope = cceCoordinator.buildEnvelope({
+            topicRef: cceTopicRef,
+            branchRef: 'main',
+            turnRef: thinkingMessageId,
+            messages: messagesForVCP,
+            ragMode: globalSettings.contextContinuityRagMode,
+        });
+    }
+
     // 构建上下文。后台流也必须带完整身份，streamManager 才能写入正确历史。
     const context = {
         admissionToken: params.admissionToken,
         agentId: agentId,
         agentName: agentConfig?.name || agentId,
         topicId: topicId,
+        flowlock: true,
         isGroupMessage: false,
         avatarUrl: agentConfig?.avatarUrl,
-        avatarColor: agentConfig?.avatarCalculatedColor
+        avatarColor: agentConfig?.avatarCalculatedColor,
+        ...(cceEnvelope ? { cceEnvelope } : {}),
     };
 
     // Streaming lifecycle is now started by the VCP stream bridge when the
@@ -220,15 +240,27 @@ async function continueWritingForContextOwned(params) {
 
     // 发送到 VCP
     params.onAdmissionDispatch?.();
-    const vcpResponse = await chatAPI.sendToVCP(
-        globalSettings.vcpServerUrl,
-        globalSettings.vcpApiKey,
-        messagesForVCP,
-        modelConfigForVCP,
-        thinkingMessageId,
-        false,
-        hostedNativeFc ? { ...context, hostedNativeFc } : context
-    );
+    let vcpResponse;
+    try {
+        vcpResponse = await chatAPI.sendToVCP(
+            globalSettings.vcpServerUrl,
+            globalSettings.vcpApiKey,
+            messagesForVCP,
+            modelConfigForVCP,
+            thinkingMessageId,
+            false,
+            hostedNativeFc ? { ...context, hostedNativeFc } : context
+        );
+    } catch (sendError) {
+        if (cceCoordinator && cceTopicRef) {
+            cceCoordinator.abortPendingCandidate?.({
+                topicRef: cceTopicRef,
+                branchRef: 'main',
+                turnRef: thinkingMessageId,
+            });
+        }
+        throw sendError;
+    }
 
     // 非流式处理
     if (!useStreaming) {
@@ -236,6 +268,13 @@ async function continueWritingForContextOwned(params) {
         const responseContext = vcpResponse?.context ?? context;
 
         if (response?.error) {
+            if (cceCoordinator && cceTopicRef) {
+                cceCoordinator.abortPendingCandidate?.({
+                    topicRef: cceTopicRef,
+                    branchRef: 'main',
+                    turnRef: thinkingMessageId,
+                });
+            }
             throw new Error(`VCP错误: ${response.error}`);
         } else if (response?.choices?.length > 0) {
             const assistantMessageContent = response.choices[0].message.content;
@@ -258,6 +297,22 @@ async function continueWritingForContextOwned(params) {
                 const saved = await chatAPI.topicAdmissionPersistAssistant(
                     { itemType: 'agent', itemId: agentId, topicId }, assistantMessage);
                 if (!saved?.success) throw new Error(saved?.error || '心跳终稿保存失败');
+                if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettings)) {
+                    if (vcpResponse?.cceCandidate) {
+                        cceCoordinator.noteServerCandidate?.({
+                            topicRef: cceTopicRef,
+                            branchRef: 'main',
+                            turnRef: thinkingMessageId,
+                            candidate: vcpResponse.cceCandidate,
+                        });
+                    }
+                    cceCoordinator.confirmHistoryPersisted?.({
+                        topicRef: cceTopicRef,
+                        branchRef: 'main',
+                        turnRef: thinkingMessageId,
+                        messages: Array.isArray(saved.history) ? saved.history : [...historyForVCP, assistantMessage],
+                    });
+                }
                 // UI/Flowlock effects cannot invalidate an already durable terminal.
                 try {
                     if (isForCurrentView && chatManagerProvider?.loadChatHistory) {
@@ -287,6 +342,22 @@ async function continueWritingForContextOwned(params) {
                     topicId,
                     category: 'flowlock-terminal'
                 }, finalHistory);
+                if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettings)) {
+                    if (vcpResponse?.cceCandidate) {
+                        cceCoordinator.noteServerCandidate?.({
+                            topicRef: cceTopicRef,
+                            branchRef: 'main',
+                            turnRef: thinkingMessageId,
+                            candidate: vcpResponse.cceCandidate,
+                        });
+                    }
+                    cceCoordinator.confirmHistoryPersisted?.({
+                        topicRef: cceTopicRef,
+                        branchRef: 'main',
+                        turnRef: thinkingMessageId,
+                        messages: finalHistory,
+                    });
+                }
 
                 if (isForCurrentView && chatManagerProvider?.loadChatHistory) {
                     await chatManagerProvider.loadChatHistory(agentId, 'agent', topicId);
@@ -308,6 +379,13 @@ async function continueWritingForContextOwned(params) {
         }
     } else {
         if (vcpResponse?.streamError) {
+            if (cceCoordinator && cceTopicRef) {
+                cceCoordinator.abortPendingCandidate?.({
+                    topicRef: cceTopicRef,
+                    branchRef: 'main',
+                    turnRef: thinkingMessageId,
+                });
+            }
             throw new Error(`流式启动失败: ${vcpResponse.errorDetail || vcpResponse.error}`);
         }
     }

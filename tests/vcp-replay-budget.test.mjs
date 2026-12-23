@@ -15,7 +15,7 @@ function bubble(mark=false) {
  return {role:'assistant',id:'test',content:'step'+receipt+'answer',assistantSegments:[{content:'step'},{tool_calls:t,reasoning_content:'batch-sig'},{content:receipt,receipt:true,tool_results:[{tool_call_id:'b',content:'kept-b'},{tool_call_id:'a',content:'[VCP-LOOP-PAGE] id=expired',archive_content:raw}]},{content:'answer',reasoning_content:'final-sig'}]};
 }
 const api={resolveConversationContext:async()=>({success:true,rules:[{runtimeSwitch:true,source:'official',id:'builtin_hosted_native_fc',enabled:true}]})};
-const opts=(enableVcpToolInjection=false)=>({settings:{enableVcpToolInjection},electronAPI:api,agentConfig:{contextTokenLimit:12000},context:{agentId:'a',topicId:'t'},history:[{role:'user',content:'before'},bubble()],pendingMessage:{role:'user',content:'next'}});
+const opts=(enableVcpToolInjection=false)=>({settings:{enableVcpToolInjection,preserveNativeFcHistory:enableVcpToolInjection},electronAPI:api,agentConfig:{contextTokenLimit:12000},context:{agentId:'a',topicId:'t'},history:[{role:'user',content:'before'},bubble()],pendingMessage:{role:'user',content:'next'}});
 const slim={preserveNativeFc:true,summariesOnly:true};
 test('partial pairs never leak an old full visible batch after switching off',()=>{
  const h=bubble();h.assistantSegments[2].tool_results.pop();const m=expand(h,slim);assert.ok(!JSON.stringify(m).includes('legacy-visible-heavy'));assert.ok(!m.some(r=>r.tool_calls||r.role==='tool'));assert.equal(m.at(-1).reasoning_content,'final-sig');
@@ -34,7 +34,7 @@ test('real IPC usage accumulator keeps first/last/peak distinct and ignores esti
  assert.equal(usage.inputTokens,3200);assert.equal(usage.peakInputTokens,9700);assert.equal(usage.lastInputTokens,5400);assert.equal(usage.toolReplay,'summary');
 });
 test('off: no tool text/arguments in assembled history; retain current FC and last signature; never mutate disk shape',async()=>{
- const o=opts(),before=structuredClone(o.history);const {messagesForVCP:m,hostedNativeFc}=await assemble(o);assert.ok(hostedNativeFc);assert.ok(!m.some(x=>x.role==='tool'||x.tool_calls));assert.ok(!/private-script|legacy-visible-heavy|expired|raw-probe|batch-sig/.test(JSON.stringify(m)));assert.match(JSON.stringify(m),/Probe 调用成功/);assert.equal(m.at(-1).reasoning_content,'final-sig');assert.deepEqual(o.history,before);
+ const o=opts(),before=structuredClone(o.history);const {messagesForVCP:m,hostedNativeFc}=await assemble(o);assert.ok(hostedNativeFc);assert.ok(!m.some(x=>x.role==='tool'||x.tool_calls));assert.ok(!/private-script|legacy-visible-heavy|expired|raw-probe|batch-sig/.test(JSON.stringify(m)));assert.ok(!/Probe 调用成功|历史工具行动/.test(JSON.stringify(m)),'ordinary cross-turn FC summary must be omitted');assert.equal(m.at(-1).reasoning_content,undefined);assert.deepEqual(o.history,before);
 });
 test('on: full paired replay in call order even after TTL; archive never emitted as a wire property',async()=>{
  const {messagesForVCP:m}=await assemble(opts(true));const t=m.filter(x=>x.role==='tool');assert.deepEqual(t.map(x=>x.tool_call_id),['a','b']);assert.equal(t[0].content[0].text,raw);assert.ok(!JSON.stringify(m).includes('archive_content'));assert.equal(m.find(x=>x.tool_calls).reasoning_content,'batch-sig');

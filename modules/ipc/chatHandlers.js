@@ -303,10 +303,11 @@ function buildVcpChatExtensionsFromMessages(messages, context = null, requestId 
     });
 
     const requestContext = buildRequestContext(context, requestId);
+    const vcpCompactionDisabled = options?.vcpCompactionDisabled === true;
     const contextContinuityEnvelope = options?.contextContinuityEnvelope && typeof options.contextContinuityEnvelope === 'object'
         ? options.contextContinuityEnvelope
         : null;
-    if (messageTimestampBindings.length === 0 && !requestContext && !contextContinuityEnvelope) {
+    if (messageTimestampBindings.length === 0 && !requestContext && !vcpCompactionDisabled && !contextContinuityEnvelope) {
         return null;
     }
 
@@ -315,6 +316,7 @@ function buildVcpChatExtensionsFromMessages(messages, context = null, requestId 
         messageMetadataMode: 'hash_only',
         ...(messageTimestampBindings.length > 0 ? { messageTimestampBindings } : {}),
         ...(requestContext ? { requestContext } : {}),
+        ...(vcpCompactionDisabled ? { vcpCompaction: false } : {}),
         ...(contextContinuityEnvelope ? { contextContinuity: contextContinuityEnvelope } : {})
     };
 }
@@ -357,7 +359,8 @@ function buildRequestContext(context, requestId) {
         agentName: agentName || undefined,
         topicId: topicId || undefined,
         ownerType: context.isGroupMessage === true ? 'group' : 'agent',
-        isGroupMessage: context.isGroupMessage === true
+        isGroupMessage: context.isGroupMessage === true,
+        ...(context.flowlock === true ? { flowlock: true } : {})
     };
 }
 
@@ -1950,7 +1953,7 @@ function initialize(mainWindow, context) {
                                         if (responseError) throw responseError;
                                         observeSleep?.(parsedChunk.choices?.[0]?.delta?.content);
                                         trajectoryCall.chunk(parsedChunk);
-                                        firstUsage = trackReplayUsage(firstUsage, parsedChunk?.usage, context?.hostedNativeFc, settings.enableVcpToolInjection);
+                                        firstUsage = parsedChunk?.usage?.estimated === true ? firstUsage : trackReplayUsage(firstUsage, parsedChunk?.usage, context?.hostedNativeFc, settings.enableVcpToolInjection);
                                         const dataPayload = { type: 'data', chunk: parsedChunk, messageId: messageId, context };
                                         sendStreamPayload(dataPayload);
                                     } catch (e) {

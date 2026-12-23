@@ -4,14 +4,28 @@ import { extractAnchors, flattenContent } from './contextCompactionFidelity.js';
 import { extractOpenIssueWindows } from './contextCompactionContinuity.js';
 import { expandHostedHistoryMessage } from './hostedToolHistory.js';
 import { hostedToolName, readHostedToolFields } from './hostedToolFields.js';
+import { projectForgeHistory, inheritForgeStages, renderForgeStages } from './contextCompactionForge.js';
+import { projectVersion2History } from './forgeCompaction/index.js';
 
 export const COMPACTION_KIND = 'vchat-context-checkpoint';
 
-export function isContextCheckpoint(message) {
+export function isV1ContextCheckpoint(message) {
     return message?.role === 'user'
         && message.contextCompaction?.kind === COMPACTION_KIND
         && message.contextCompaction?.version === 1
         && typeof message.contextCompaction.checkpoint === 'string';
+}
+
+export function isV2ContextCheckpoint(message) {
+    return message?.role === 'user'
+        && message.contextCompaction?.kind === COMPACTION_KIND
+        && message.contextCompaction?.version === 2
+        && typeof message.contextCompaction.checkpoint === 'string'
+        && Array.isArray(message.contextCompaction.shadowedSpans);
+}
+
+export function isContextCheckpoint(message) {
+    return isV1ContextCheckpoint(message) || isV2ContextCheckpoint(message);
 }
 
 function checkpointFailure(value) {
@@ -28,16 +42,34 @@ function isBrokenCheckpoint(message) {
     return isContextCheckpoint(message) && checkpointFailure(message.contextCompaction.checkpoint) !== null;
 }
 
-/** UI history remains complete; outbound history starts at the newest usable checkpoint. */
+/** UI history remains complete; v1 cuts prefix, v2 shadows spans in place while preserving Genesis Pin and recent-tail. */
 export function effectiveContextHistory(history = []) {
     let start = 0;
     for (let index = history.length - 1; index >= 0; index--) {
-        if (isContextCheckpoint(history[index]) && !isBrokenCheckpoint(history[index])) {
+        if (isV1ContextCheckpoint(history[index]) && !isBrokenCheckpoint(history[index])) {
             start = index;
             break;
         }
     }
-    return history.slice(start).filter(message => message && !message.isThinking && !isBrokenCheckpoint(message));
+    const clean = history.slice(start).filter(message => message && !message.isThinking && !isBrokenCheckpoint(message));
+    return projectVersion2History(clean, { stripFlowlockControls: false });
+}
+
+/** Request-boundary projection shared by sending, pre-send pricing and T2.
+ * Never use its savings to price an already running server tool loop. */
+export function projectContextHistory(history = [], options = {}) {
+    let start = 0;
+    for (let index = history.length - 1; index >= 0; index--) {
+        if (isV1ContextCheckpoint(history[index]) && !isBrokenCheckpoint(history[index])) {
+            start = index;
+            break;
+        }
+    }
+    const clean = history.slice(start).filter(message => message && !message.isThinking && !isBrokenCheckpoint(message));
+    const v2Projected = projectVersion2History(clean, {
+        stripFlowlockControls: options.stripFlowlockControls === true,
+    });
+    return projectForgeHistory(v2Projected);
 }
 
 function removeRanges(text, ranges) {
@@ -184,9 +216,17 @@ export function prepareCompactionState(history = []) {
     const effective = effectiveContextHistory(history);
     const previous = isContextCheckpoint(effective[0]) ? effective[0] : null;
     const diaries = (previous?.contextCompaction.diaries || []).map(diary => ({ ...diary }));
-    const warnings = [...(previous?.contextCompaction.warnings || [])];
+    const inherited = inheritForgeStages(history, previous?.contextCompaction.forgeState);
+    const warnings = [...(previous?.contextCompaction.warnings || []), ...inherited.warnings];
+    const inheritedState = { version: 1, stages: inherited.stages };
+    // Reserve inherited metadata first; never silently trim an older stage to admit a new fold.
+    const projection = projectForgeHistory(effective, {
+        maxLedgerChars: Math.max(0, 24000 - JSON.stringify(inheritedState).length),
+    });
+    const forgeStages = [...inherited.stages, ...projection.stages];
+    const forgeState = forgeStages.length ? { version: 1, stages: forgeStages } : undefined;
     const hostedAuditSources = [];
-    const messages = effective.flatMap(message => {
+    const messages = projection.history.flatMap(message => {
         if (isContextCheckpoint(message)) {
             return [{ role: 'user', content: message.contextCompaction.checkpoint }];
         }
@@ -230,6 +270,7 @@ export function prepareCompactionState(history = []) {
         messages, diaries, hostedAuditSources, warnings: [...new Set(warnings)], sourceCount: effective.length,
         previousCheckpoint: previous ? previous.contextCompaction.checkpoint : null,
         previousAuditMissing,
+        ...(forgeState ? { forgeState, forgeText: renderForgeStages(forgeStages) } : {}),
     };
 }
 

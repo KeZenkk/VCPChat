@@ -134,6 +134,10 @@ export const advancedFeaturesSection = section('advanced-features', '高级功�
                     { value: 'in_place_replay', label: '经典原位回放（in_place_replay）' },
                 ],
             }),
+            switchField('preserveNativeFcHistory', {
+                label: '跨轮保留原生 FC 历史',
+                hint: '默认关闭。关闭时跨轮使用工具摘要与显式 mark_history 回执，且不主动回放历史推理字段；开启时尝试完整回放原生工具调用、结果与推理签名。不影响当前轮原生 FC 执行与本地历史存储。',
+            }),
         ],
     }),
     switchField('enableDistributedServer', {

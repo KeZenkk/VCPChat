@@ -1,6 +1,6 @@
 import '../tavernRulesEngine.js';
 import { stripHiddenToolResults } from '../renderer/toolResultRegions.js';
-import { effectiveContextHistory, isContextCheckpoint } from './contextCompactionState.js';
+import { isContextCheckpoint, projectContextHistory } from './contextCompactionState.js';
 import { expandHostedHistoryMessage } from './hostedToolHistory.js';
 
 function requireDependency(value, name) {
@@ -49,7 +49,7 @@ function attachTimestampMetadata(vcpMessage, historyMessage) {
         ...vcpMessage,
         __vcpchatTimestampMeta: {
             messageId: historyMessage.id,
-            role: historyMessage.role,
+            role: vcpMessage.role || historyMessage.role,
             timestamp: historyMessage.timestamp,
         },
     };
@@ -409,8 +409,77 @@ function applyContextRules(messages, rules, engine) {
 // 在携带工作区快照元数据时按话题 + 工作区配置 + 展开设置 + 压缩锚点 + 手动刷新代际做有界冻结。
 const WORKSPACE_PLACEHOLDER_HINT = '{{VCPChatWorkSpace';
 const WORKSPACE_SNAPSHOT_CACHE_LIMIT = 64;
+const WORKSPACE_SNAPSHOT_STORAGE_KEY = 'vcp_workspace_prompt_snapshot_v1';
+const WORKSPACE_SNAPSHOT_MAX_ENTRY_CHARS = 262144;
 const TRANSIENT_WORKSPACE_FALLBACK_RE = /\[VCPChat 工作区(?:服务未就绪|展开失败:| [^\]]+ 索引不可用:)/;
 const workspaceSnapshotCaches = new WeakMap();
+
+function resolveWorkspaceSnapshotStorage(explicitStorage = undefined) {
+    if (explicitStorage === null) return null;
+    const candidate = explicitStorage !== undefined
+        ? explicitStorage
+        : (typeof globalThis !== 'undefined' ? globalThis.localStorage : null);
+    if (
+        candidate
+        && typeof candidate.getItem === 'function'
+        && typeof candidate.setItem === 'function'
+        && typeof candidate.removeItem === 'function'
+    ) {
+        return candidate;
+    }
+    return null;
+}
+
+function loadPersistedWorkspaceSnapshots(storage) {
+    if (!storage) return null;
+    try {
+        const raw = storage.getItem(WORKSPACE_SNAPSHOT_STORAGE_KEY);
+        if (!raw) return new Map();
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        const map = new Map();
+        for (const pair of list) {
+            if (!Array.isArray(pair) || pair.length !== 2) continue;
+            const [key, entry] = pair;
+            if (
+                typeof key === 'string' && key
+                && entry && typeof entry === 'object'
+                && typeof entry.fingerprint === 'string'
+                && typeof entry.text === 'string'
+                && isCacheableWorkspaceExpansion(entry.text)
+            ) {
+                map.set(key, { fingerprint: entry.fingerprint, text: entry.text });
+            }
+        }
+        return map;
+    } catch {
+        return new Map();
+    }
+}
+
+function savePersistedWorkspaceSnapshots(storage, map) {
+    if (!storage || !(map instanceof Map)) return;
+    try {
+        if (map.size === 0) {
+            storage.removeItem(WORKSPACE_SNAPSHOT_STORAGE_KEY);
+            return;
+        }
+        const entries = [...map.entries()];
+        while (entries.length > WORKSPACE_SNAPSHOT_CACHE_LIMIT) {
+            entries.shift();
+        }
+        while (entries.length > 0) {
+            try {
+                storage.setItem(WORKSPACE_SNAPSHOT_STORAGE_KEY, JSON.stringify({ version: 1, entries }));
+                return;
+            } catch {
+                // 配额不足时淘汰最旧条目重试，绝不抛错阻断聊天发送
+                entries.shift();
+            }
+        }
+        storage.removeItem(WORKSPACE_SNAPSHOT_STORAGE_KEY);
+    } catch { /* ignore storage failure */ }
+}
 
 function getWorkspaceSnapshotCache(electronAPI, { create = false } = {}) {
     if (!electronAPI || (typeof electronAPI !== 'object' && typeof electronAPI !== 'function')) {
@@ -482,26 +551,37 @@ function buildWorkspaceTopicCacheKey(context) {
     return `${agentId}::${topicId}`;
 }
 
-function invalidateWorkspacePromptSnapshot(electronAPI, { agentId, topicId } = {}) {
+function invalidateWorkspacePromptSnapshot(electronAPI, { agentId, topicId, storage } = {}) {
     const cache = getWorkspaceSnapshotCache(electronAPI, { create: false });
-    if (!cache) return 0;
-    if (agentId && topicId) {
-        return cache.delete(`${String(agentId).trim()}::${String(topicId).trim()}`) ? 1 : 0;
-    }
-    if (agentId) {
-        const prefix = `${String(agentId).trim()}::`;
-        let removed = 0;
-        for (const key of [...cache.keys()]) {
-            if (key.startsWith(prefix)) {
-                cache.delete(key);
-                removed += 1;
-            }
+    const persistedStorage = resolveWorkspaceSnapshotStorage(storage);
+    const persisted = persistedStorage ? loadPersistedWorkspaceSnapshots(persistedStorage) : null;
+    const removeFrom = (target) => {
+        if (!target) return 0;
+        if (agentId && topicId) {
+            return target.delete(`${String(agentId).trim()}::${String(topicId).trim()}`) ? 1 : 0;
         }
-        return removed;
+        if (agentId) {
+            const prefix = `${String(agentId).trim()}::`;
+            let removed = 0;
+            for (const key of [...target.keys()]) {
+                if (key.startsWith(prefix)) {
+                    target.delete(key);
+                    removed += 1;
+                }
+            }
+            return removed;
+        }
+        const size = target.size;
+        target.clear();
+        return size;
+    };
+
+    const memRemoved = removeFrom(cache);
+    const persistedRemoved = removeFrom(persisted);
+    if (persisted && persistedRemoved > 0) {
+        savePersistedWorkspaceSnapshots(persistedStorage, persisted);
     }
-    const size = cache.size;
-    cache.clear();
-    return size;
+    return Math.max(memRemoved, persistedRemoved);
 }
 
 function isCacheableWorkspaceExpansion(expandedText) {
@@ -521,16 +601,32 @@ async function expandWorkspacePlaceholdersInPrompt(electronAPI, text, snapshot =
         && (freezeOptions?.freeze === true || hasWorkspaceSnapshotMetadata(snapshot))
     );
     const cache = shouldFreeze ? getWorkspaceSnapshotCache(electronAPI, { create: true }) : null;
+    const storage = shouldFreeze ? resolveWorkspaceSnapshotStorage(freezeOptions?.storage) : null;
     const fingerprint = shouldFreeze
         ? buildWorkspaceSnapshotFingerprint(text, snapshot, freezeOptions?.compactionAnchor || 'none')
         : null;
 
     if (cache && fingerprint) {
-        const hit = cache.get(topicKey);
+        let hit = cache.get(topicKey);
+        if (!hit && storage) {
+            const persisted = loadPersistedWorkspaceSnapshots(storage);
+            const persistedHit = persisted?.get(topicKey);
+            if (persistedHit && persistedHit.fingerprint === fingerprint) {
+                hit = persistedHit;
+                persisted.delete(topicKey);
+                persisted.set(topicKey, hit);
+                savePersistedWorkspaceSnapshots(storage, persisted);
+            }
+        }
         if (hit && hit.fingerprint === fingerprint) {
-            // 刷新 LRU 顺序
+            // 刷新内存 LRU 顺序
             cache.delete(topicKey);
             cache.set(topicKey, hit);
+            while (cache.size > WORKSPACE_SNAPSHOT_CACHE_LIMIT) {
+                const oldestKey = cache.keys().next().value;
+                if (oldestKey === undefined) break;
+                cache.delete(oldestKey);
+            }
             return hit.text;
         }
     }
@@ -539,12 +635,19 @@ async function expandWorkspacePlaceholdersInPrompt(electronAPI, text, snapshot =
         const result = await electronAPI.expandWorkspacePlaceholders(text, snapshot);
         if (result?.success && typeof result.text === 'string') {
             if (cache && fingerprint && isCacheableWorkspaceExpansion(result.text)) {
+                const entry = { fingerprint, text: result.text };
                 cache.delete(topicKey);
-                cache.set(topicKey, { fingerprint, text: result.text });
+                cache.set(topicKey, entry);
                 while (cache.size > WORKSPACE_SNAPSHOT_CACHE_LIMIT) {
                     const oldestKey = cache.keys().next().value;
                     if (oldestKey === undefined) break;
                     cache.delete(oldestKey);
+                }
+                if (storage && result.text.length <= WORKSPACE_SNAPSHOT_MAX_ENTRY_CHARS) {
+                    const persisted = loadPersistedWorkspaceSnapshots(storage) || new Map();
+                    persisted.delete(topicKey);
+                    persisted.set(topicKey, entry);
+                    savePersistedWorkspaceSnapshots(storage, persisted);
                 }
             }
             return result.text;
@@ -572,6 +675,30 @@ export function selectAgentContextHistory(history, agentConfig) {
     return history.slice(start);
 }
 
+// 跨伙伴 TopicSponsor 留言在落盘与 UI 保留 assistant 身份，但单聊出站投影为 user，
+// 防止与当前助手上一条回复连续成两条匿名 assistant 后被上游无分隔拼接。
+function resolveOutboundMessageRole(historyMessage, context = {}) {
+    if (
+        historyMessage?.role === 'assistant'
+        && !historyMessage.tool_calls?.length
+        && historyMessage._metadata?.isPluginReply === true
+    ) {
+        const speakerAgentId = typeof historyMessage._metadata.speaker_agent_id === 'string'
+            ? historyMessage._metadata.speaker_agent_id.trim()
+            : (typeof historyMessage.agentId === 'string' ? historyMessage.agentId.trim() : '');
+        const targetAgentId = typeof context?.agentId === 'string' ? context.agentId.trim() : '';
+        if (speakerAgentId && targetAgentId && speakerAgentId !== targetAgentId) {
+            return 'user';
+        }
+    }
+    return historyMessage.role;
+}
+
+function shouldPreserveNativeFcHistory({ settings = null, preserveNativeFcHistory } = {}) {
+    if (typeof preserveNativeFcHistory === 'boolean') return preserveNativeFcHistory;
+    return settings?.preserveNativeFcHistory === true;
+}
+
 // The entry point is intentionally mode-independent: intent chooses history, not prompt bytes.
 async function assembleRequestMessages({
     electronAPI, tavernEngine = null, agentConfig = {}, history, settings,
@@ -580,12 +707,14 @@ async function assembleRequestMessages({
     systemPromptAppend, systemPromptPrefix,
     transformMessageText = null, buildMessageContent = null,
     postProcessMessageContent = null, tavernRules = null,
-    freezeWorkspaceSnapshot,
+    freezeWorkspaceSnapshot, workspaceSnapshotStorage,
+    preserveNativeFcHistory,
 } = {}) {
     requireDependency(electronAPI, 'electronAPI');
     if (!Array.isArray(history)) throw new TypeError('Single chat history must be an array');
     if (!context.agentId) throw new Error('Context assembly requires agentId');
-    const retainedHistory = selectAgentContextHistory(effectiveContextHistory(history), agentConfig);
+    const projectedHistory = projectContextHistory(history, { stripFlowlockControls: true }).history;
+    const retainedHistory = selectAgentContextHistory(projectedHistory, agentConfig);
     const hasTemporaryPrompt = Boolean(temporaryPrompt?.trim());
     if (hasTemporaryPrompt) currentUserMessage = { role: 'user', content: temporaryPrompt };
     let snapshot = conversationSnapshot;
@@ -599,15 +728,19 @@ async function assembleRequestMessages({
     const fcRule = snapshot?.rules?.find?.(rule => rule?.runtimeSwitch === true &&
         rule.id === 'builtin_hosted_native_fc' && rule.source === 'official' && rule.enabled === true);
     const hostedNativeFc = fcRule ? (fcRule.functionDescription || true) : false;
+    const preserveNativeHistory = shouldPreserveNativeFcHistory({ settings, preserveNativeFcHistory });
+    const replayNativeFcHistory = Boolean(hostedNativeFc && preserveNativeHistory);
     const outboundHistory = retainedHistory.flatMap(message => expandHostedHistoryMessage(
         message,
-        { preserveNativeFc: Boolean(hostedNativeFc), summariesOnly: settings?.enableVcpToolInjection === false },
+        replayNativeFcHistory
+            ? { preserveNativeFc: true, summariesOnly: settings?.enableVcpToolInjection === false }
+            : { omitOrdinaryToolHistory: true },
     ));
     const effectiveHistory = hasTemporaryPrompt ? [...outboundHistory, currentUserMessage] : outboundHistory;
-        const engine = resolveTavernEngine(tavernEngine);
-        const rules = Array.isArray(tavernRules)
-            ? tavernRules
-            : snapshot ? (Array.isArray(snapshot.rules) ? snapshot.rules : []) : await loadTavernRules(electronAPI);
+    const engine = resolveTavernEngine(tavernEngine);
+    const rules = Array.isArray(tavernRules)
+        ? tavernRules
+        : snapshot ? (Array.isArray(snapshot.rules) ? snapshot.rules : []) : await loadTavernRules(electronAPI);
         const contentBuilder = buildMessageContent || buildDefaultMessageContent;
         const attachmentReads = contentBuilder === buildDefaultMessageContent ? new Map() : undefined;
         const messages = [];
@@ -646,13 +779,14 @@ async function assembleRequestMessages({
                 }));
             }
 
+            const outboundRole = resolveOutboundMessageRole(historyMessage, context);
             messages.push(attachTimestampMetadata({
-                role: historyMessage.role,
-                content: historyMessage.role === 'assistant' && historyMessage.tool_calls?.length
+                role: outboundRole,
+                content: outboundRole === 'assistant' && historyMessage.tool_calls?.length
                     && content.every(part => part.type === 'text' && !part.text?.trim()) ? null : content,
                 ...(isContextCheckpoint(historyMessage) ? { __vcpContextCheckpoint: true } : {}),
                 ...(historyMessage.name ? { name: historyMessage.name } : {}),
-                ...(historyMessage.reasoning_content ? { reasoning_content: historyMessage.reasoning_content } : {}),
+                ...(preserveNativeHistory && historyMessage.reasoning_content ? { reasoning_content: historyMessage.reasoning_content } : {}),
                 ...(historyMessage.tool_calls ? { tool_calls: historyMessage.tool_calls } : {}),
                 ...(historyMessage.tool_call_id ? { tool_call_id: historyMessage.tool_call_id } : {}),
             }, historyMessage));
@@ -677,8 +811,9 @@ async function assembleRequestMessages({
             snapshot,
             {
                 topicKey: buildWorkspaceTopicCacheKey(context),
-                compactionAnchor: buildCompactionAnchorSignature(retainedHistory),
+                compactionAnchor: buildCompactionAnchorSignature(projectedHistory),
                 freeze: freezeWorkspaceSnapshot,
+                storage: workspaceSnapshotStorage,
             }
         );
         if (systemPrompt.trim()) {
@@ -732,6 +867,7 @@ export {
     describeLiveReference,
     buildDefaultMessageContent,
     buildModelConfig,
+    shouldPreserveNativeFcHistory,
     assembleRequestMessages,
     buildConversationSystemPrefix,
     joinAgentTopicHistoryPath,

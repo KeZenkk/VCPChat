@@ -2,7 +2,7 @@ import { reconcileEditedAssistantSegments } from '../chat/hostedToolHistory.js';
 import { identifyToolCard, removeToolCard, toolCardRevision } from './toolCardHistoryEdit.js';
 // modules/renderer/messageContextMenu.js
 import { effectiveContextHistory, isContextCheckpoint } from '../chat/contextCompactionState.js';
-import { assertContextWithinLimit } from '../chat/contextCompactionService.js';
+import { assertContextWithinLimit, isCompactionEnabled } from '../chat/contextCompactionService.js';
 import { assembleRequestMessages, joinAgentTopicHistoryPath } from '../chat/chatContextPipeline.js';
 import {
     buildOutboundAnchors,
@@ -1156,7 +1156,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
     }
 
     const historyForRegeneration = effectiveContextHistory(currentChatHistoryArray.slice(0, originalMessageIndex));
-    if (globalSettingsVal?.enableContextCompaction === true && currentSelectedItemVal.type === 'agent') {
+    if (isCompactionEnabled(globalSettingsVal) && currentSelectedItemVal.type === 'agent') {
         // 先检查再截断历史：超出上限时不动现有回复。
         try {
             assertContextWithinLimit(historyForRegeneration, currentSelectedItemVal.config || currentSelectedItemVal, '', globalSettingsVal);
@@ -1499,6 +1499,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             history: historyForRegeneration, context,
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
             buildMessageContent: buildRegenerationContent,
+            settings: globalSettingsVal,
         });
         const cceCoordinator = contextMenuDependencies.contextContinuityCoordinator
             || mainRefs.contextContinuityCoordinator
