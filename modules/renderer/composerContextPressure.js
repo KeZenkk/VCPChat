@@ -283,6 +283,7 @@ export function computeContextPressureSnapshot({
     fixedBaseline = null,
     draft = null,
     isCompacting = false,
+    compactBlockReason = '',
 } = {}) {
     const itemId = selectedItem?.id ?? null;
     const itemType = selectedItem?.type ?? null;
@@ -483,6 +484,43 @@ export function computeContextPressureSnapshot({
             ? formatPressurePercent(windowRatio)
             : (totalTokens > 0 ? formatTokenCount(totalTokens) : '0'));
 
+    const trimmedBlockReason = typeof compactBlockReason === 'string' ? compactBlockReason.trim() : '';
+    const canCompact = Boolean(
+        hasConversation
+        && itemType === 'agent'
+        && compactionEnabled
+        && effectiveCount >= 2
+        && !isCompacting
+        && !liveMatchesScope
+        && !trimmedBlockReason
+    );
+    const compactDisabledReason = !compactionEnabled
+        ? 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮'
+        : itemType !== 'agent'
+            ? '群聊暂不支持手动触发后端压缩'
+            : isCompacting
+                ? '正在执行后端压缩，请稍候'
+                : liveMatchesScope
+                    ? '请等待当前回复结束后再压缩'
+                    : trimmedBlockReason
+                        ? trimmedBlockReason
+                        : effectiveCount < 2
+                            ? '当前话题历史不足，暂无可压腹地'
+                            : '';
+
+    const promptCache = computePromptCacheStats(
+        liveMatchesScope && liveStream?.messageId
+            ? rawHistory.filter(msg => msg?.id !== liveStream.messageId)
+            : rawHistory,
+        liveUsage
+    );
+    const highCacheWarning = Boolean(
+        canCompact
+        && promptCache?.available
+        && promptCache.lastHitRatio >= 0.8
+        && (windowRatio === null || windowRatio < 0.7)
+    );
+
     return {
         hasConversation,
         itemId,
@@ -521,16 +559,10 @@ export function computeContextPressureSnapshot({
         checkpointCount,
         messageCount: rawHistory.length,
         effectiveMessageCount: effectiveCount,
-        canCompact: false,
-        compactDisabledReason: !compactionEnabled
-            ? 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮'
-            : '前端手动压缩已退役，由 VCPToolBox 后端自动接管',
-        promptCache: computePromptCacheStats(
-            liveMatchesScope && liveStream?.messageId
-                ? rawHistory.filter(msg => msg?.id !== liveStream.messageId)
-                : rawHistory,
-            liveUsage
-        ),
+        canCompact,
+        compactDisabledReason,
+        highCacheWarning,
+        promptCache,
     };
 }
 
@@ -669,6 +701,7 @@ export function mountComposerContextPressure({
     getSettings,
     getAttachments = () => [],
     isCompactionBusy = () => false,
+    getCompactionBlockReason = null,
     onCompact = null,
     watchConversationCurrent = null,
     followConversationSelection = null,
@@ -773,7 +806,7 @@ export function mountComposerContextPressure({
             popover.compactBtn.hidden = true;
             popover.compactBtn.disabled = true;
             popover.compactBtn.title = snapshot.compactDisabledReason;
-            popover.compactBtn.textContent = '后端自动压缩';
+            popover.compactBtn.textContent = '立即后端压缩';
             return;
         }
 
@@ -912,6 +945,9 @@ export function mountComposerContextPressure({
         if (snapshot.limit === null && snapshot.itemType === 'agent') {
             notes.push('可在右侧 Agent 设置填写「上下文Token上限」以启用百分比预警');
         }
+        if (snapshot.highCacheWarning) {
+            notes.push(`上轮缓存命中 ${formatCacheHitPercent(snapshot.promptCache.lastHitRatio, { precise: true })}，低水位强压可能打断热缓存`);
+        }
         if (notes.length > 0) {
             popover.extraNote.textContent = notes.join(' · ');
             popover.extraNote.hidden = false;
@@ -919,10 +955,14 @@ export function mountComposerContextPressure({
             popover.extraNote.hidden = true;
         }
 
-        popover.compactBtn.hidden = true;
-        popover.compactBtn.disabled = true;
-        popover.compactBtn.textContent = '后端自动压缩';
-        popover.compactBtn.title = snapshot.compactDisabledReason;
+        const hasRemoteTrigger = typeof onCompact === 'function' && snapshot.itemType === 'agent';
+        popover.compactBtn.hidden = !hasRemoteTrigger;
+        popover.compactBtn.disabled = !hasRemoteTrigger || !snapshot.canCompact;
+        popover.compactBtn.textContent = snapshot.isCompacting ? '压缩中…' : '立即后端压缩';
+        popover.compactBtn.title = snapshot.compactDisabledReason
+            || (snapshot.highCacheWarning
+                ? '低水位强压可能打断热前缀缓存；点击仍会触发后端压缩（不改写本地 history.json）'
+                : '触发后端立即压缩并写入 archive.db（不改写本地 history.json，下轮发送 0ms 复用）');
     };
 
     const render = () => {
@@ -948,6 +988,7 @@ export function mountComposerContextPressure({
             liveStream: liveStreamState,
             draft: readDraft(),
             isCompacting: busy,
+            compactBlockReason: typeof getCompactionBlockReason === 'function' ? (getCompactionBlockReason() || '') : '',
         });
         if (selectedItem?.type === 'agent' && snapshot.calibratedFixedTokens > 0) {
             baselines.record(selectedItem.id, snapshot.calibratedFixedTokens, {

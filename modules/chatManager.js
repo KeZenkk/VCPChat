@@ -65,6 +65,7 @@ export const chatManager = (() => {
     let cceHistorySaveUnsubscribe = null;
     const streamCompactionRequests = new Map();
     const streamBoundaryChecks = new Map();
+    const inFlightBackendCompactions = new Set();
 
     function getCceTopicRef(context) {
         if (!context || context.isGroupMessage) return '';
@@ -437,13 +438,16 @@ export const chatManager = (() => {
     }
 
     function isContextCompacting(scope = currentCompactionScope()) {
+        const sig = `${scope?.itemId}:${scope?.topicId}`;
         return contextCompactionService?.isBusy(scope) === true
+            || (scope?.itemType === 'agent' && scope?.topicId && inFlightBackendCompactions.has(sig))
             || [...streamCompactionRequests.values()].some(value => !value.cancelled && value.itemId === scope?.itemId
                 && value.itemType === scope?.itemType && value.topicId === scope?.topicId);
     }
 
     function hasActiveWork() {
         if (contextCompactionService?.hasAnyBusy?.() === true) return true;
+        if (inFlightBackendCompactions.size > 0) return true;
         if ([...streamCompactionRequests.values()].some(value => !value?.cancelled)) return true;
         if (pendingSendContexts.size > 0) return true;
         return false;
@@ -486,8 +490,113 @@ export const chatManager = (() => {
         return '';
     }
 
-    async function compactContext() {
-        return { skipped: true, reason: 'frontend-compaction-retired' };
+    async function compactContext(options = {}) {
+        const scope = options?.scope || currentCompactionScope();
+        const blockReason = getContextCompactionBlockReason(scope);
+        const notify = (msg, type = 'info') => {
+            if (options?.suppressErrorToast && type === 'error') return;
+            uiHelper?.showToastNotification?.(msg, type);
+        };
+        if (blockReason) {
+            notify(blockReason, 'info');
+            return { ok: false, skipped: true, reason: 'blocked', error: blockReason };
+        }
+        const settings = globalSettingsRef?.get?.() || {};
+        if (settings.enableVcpCompaction === false) {
+            const msg = 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮';
+            notify(msg, 'info');
+            return { ok: false, skipped: true, reason: 'request-disabled', error: msg };
+        }
+        if (typeof electronAPI?.triggerBackendCompaction !== 'function') {
+            const msg = '当前客户端版本未接入后端压缩触发通道';
+            notify(msg, 'error');
+            throw new Error(msg);
+        }
+        const sig = `${scope.itemId}:${scope.topicId}`;
+        if (inFlightBackendCompactions.has(sig)) {
+            return { ok: false, skipped: true, reason: 'already-running' };
+        }
+        inFlightBackendCompactions.add(sig);
+        notifySendStateChanged();
+        try {
+            const [agentConfig, rawHistory] = await Promise.all([
+                electronAPI.getAgentConfig(scope.itemId),
+                getHistory(scope.itemId, 'agent', scope.topicId),
+            ]);
+            if (!agentConfig) {
+                throw new Error('无法读取当前 Agent 配置');
+            }
+            const historySnapshotForVCP = Array.isArray(rawHistory)
+                ? rawHistory.filter(msg => msg && !msg.isThinking)
+                : [];
+            if (historySnapshotForVCP.length < 2) {
+                const msg = '当前话题历史不足，暂无可压腹地';
+                notify(msg, 'info');
+                return { ok: true, changed: false, skipped: true, reason: 'too-short' };
+            }
+            const reqId = `manual-compact-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            const requestTextOptions = createRequestTextOptions(agentConfig, historySnapshotForVCP, null);
+            const orchestrated = await singleChatRequestOrchestrator.buildRequest({
+                settings,
+                agentConfig,
+                history: historySnapshotForVCP,
+                messageId: reqId,
+                context: {
+                    agentId: scope.itemId,
+                    agentName: agentConfig.name || scope.itemId,
+                    itemType: 'agent',
+                    topicId: scope.topicId,
+                    isGroupMessage: false,
+                },
+                currentUserMessageId: null,
+                ...requestTextOptions,
+                buildMessageContent: buildDefaultMessageContent,
+            });
+            const result = await electronAPI.triggerBackendCompaction({
+                messages: orchestrated.messages,
+                model: orchestrated.modelConfig?.model || agentConfig.model || '',
+                sessionId: scope.topicId,
+                contextTokenLimit: orchestrated.modelConfig?.contextTokenLimit,
+                requestId: reqId,
+                vcpchatExtensions: {
+                    requestContext: {
+                        requestId: reqId,
+                        agentId: scope.itemId,
+                        agentName: agentConfig.name || scope.itemId,
+                        topicId: scope.topicId,
+                        ownerType: 'agent',
+                        isGroupMessage: false,
+                    },
+                },
+            });
+            if (!result || result.ok === false) {
+                const errMsg = result?.error || '后端压缩触发失败';
+                if (result?.skipped) {
+                    notify(errMsg, 'info');
+                    return result;
+                }
+                throw new Error(errMsg);
+            }
+            const fmt = n => (Number(n) || 0).toLocaleString('en-US');
+            if (result.alreadyCompacted) {
+                notify(`已命中已有压缩卡（省 ${fmt(result.savedTokens)} tokens），下轮发送 0ms 复用`, 'info');
+            } else if (result.createdCount > 0) {
+                notify(`后端压缩完成：新增 ${result.createdCount} 张卡，省 ${fmt(result.savedTokens)} tokens（下轮发送 0ms 复用）`, 'success');
+            } else if (result.reason === 'already-running') {
+                notify('该话题已有后端压缩任务正在执行，请稍候', 'info');
+            } else {
+                notify('当前话题暂无可进一步压缩的腹地', 'info');
+            }
+            return result;
+        } catch (error) {
+            if (!options?.suppressErrorToast) {
+                uiHelper?.showToastNotification?.(`后端压缩失败：${error?.message || error}`, 'error');
+            }
+            throw error;
+        } finally {
+            inFlightBackendCompactions.delete(sig);
+            notifySendStateChanged();
+        }
     }
 
     function requireHistoryRepository() {

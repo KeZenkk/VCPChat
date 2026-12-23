@@ -69,6 +69,7 @@ module.exports = {
         onVCPStreamEvent: on('vcp-stream-event'),
         onVCPStreamChunk: on('vcp-stream-chunk'),
         interruptVcpRequest: invoke('interrupt-vcp-request', 'data'),
+        triggerBackendCompaction: invoke('vcp-trigger-backend-compaction', 'payload'),
         setToolLoopCompressionReady: invoke('tool-loop:compression-ready', 'messageId', 'needed'),
 
         // 附件与按话题草稿

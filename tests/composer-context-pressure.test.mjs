@@ -163,8 +163,8 @@ test('computeContextPressureSnapshot: 锚定上游 usage、叠加草稿/流式�
     assert.ok(snap.totalTokens > 350_000);
     assert.equal(snap.level, 'warm');
     assert.equal(snap.localAutoCompactionEnabled, false);
-    assert.equal(snap.canCompact, false, '前端手动压缩已退役，不可本地触发');
-    assert.match(snap.compactDisabledReason, /后端|当前回复结束/);
+    assert.equal(snap.canCompact, false, '流式回复期间不可触发手动后端压缩');
+    assert.match(snap.compactDisabledReason, /当前回复结束/);
 
     // 跨话题流式数据不应污染当前话题
     const otherTopicSnap = computeContextPressureSnapshot({
@@ -182,8 +182,21 @@ test('computeContextPressureSnapshot: 锚定上游 usage、叠加草稿/流式�
     });
     assert.equal(otherTopicSnap.isStreaming, false);
     assert.equal(otherTopicSnap.liveStreamTokens, 0);
-    assert.equal(otherTopicSnap.canCompact, false);
-    assert.match(otherTopicSnap.compactDisabledReason, /后端/);
+    assert.equal(otherTopicSnap.canCompact, true, '空闲单聊且总开关开启时允许触发后端压缩');
+    assert.equal(otherTopicSnap.compactDisabledReason, '');
+
+    // 高缓存命中 + 低水位时给出轻提醒（不禁用）
+    const hotCacheSnap = computeContextPressureSnapshot({
+        selectedItem: agent,
+        topicId: 'topic-1',
+        history: [
+            { id: 'u1', role: 'user', content: 'hi' },
+            { id: 'a1', role: 'assistant', content: 'ok', contextUsage: { inputTokens: 219_000, cachedInputTokens: 215_000 } },
+        ],
+        settings: { enableVcpCompaction: true },
+    });
+    assert.equal(hotCacheSnap.canCompact, true);
+    assert.equal(hotCacheSnap.highCacheWarning, true);
 
     // 群聊支持显示压力且保持不可手动压缩
     const groupSnap = computeContextPressureSnapshot({
@@ -350,11 +363,26 @@ test('mountComposerContextPressure: 环弧更新、详情浮卡交互、手动�
     controller.clearLiveStream('stream-1');
     assert.equal(button.dataset.streaming, 'false');
 
-    // 前端手动压缩按钮已隐藏（由后端统一接管），外部设置切换仍可实时更新快照与提示
+    // 浮卡「立即后端压缩」薄遥控按钮已亮回：可点击触发、执行中防连点且失败不锁死
     const compactBtn = popover.querySelector('.vcp-pressure-action-btn.is-primary');
-    assert.equal(compactBtn.hidden, true);
+    assert.equal(compactBtn.hidden, false);
+    assert.equal(compactBtn.disabled, false);
+    assert.equal(compactBtn.textContent, '立即后端压缩');
+    failCompact = true;
+    compactBtn.click();
+    await tick(20);
+    assert.equal(compactCalls, 1);
+    assert.equal(compactBtn.disabled, false);
+    assert.ok(notices.some(n => n.type === 'error' && /压缩服务暂不可用/.test(n.message)));
+    compactBtn.click();
+    await tick(10);
     assert.equal(compactBtn.disabled, true);
-    assert.equal(compactCalls, 0);
+    assert.equal(compactBtn.textContent, '压缩中…');
+    compactBtn.click(); // 防连点
+    assert.equal(compactCalls, 2);
+    resolveCompact?.();
+    await tick(20);
+    assert.equal(compactBtn.disabled, false);
 
     // 外部设置更新同步：关闭后端压缩总开关后快照实时反映
     settings = { enableVcpCompaction: false };
