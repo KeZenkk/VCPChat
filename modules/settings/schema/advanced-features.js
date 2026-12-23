@@ -77,8 +77,8 @@ function buildMermaidRepairModelRow(doc) {
 
 export const advancedFeaturesSection = section('advanced-features', '高级功能', [
     disclosure('contextCompactionSettings', {
-        title: '上下文智能压缩（仅单聊）',
-        description: '保留完整聊天历史，仅向主 AI 发送最新快照及后续消息。发送前达到 Agent 上下文容量的估算 85% 时压缩；流式工具回执结束时达到估算容量，则立即按正常中止回复流程停止并压缩。',
+        title: '上下文智能压缩（已迁至后端）',
+        description: '客户端重型压缩引擎已退役，压缩决策、归档与历史复用统一由 VCPToolBox 后端接管（可通过聊天输入栏左侧「VCP 压缩」按钮总控）。旧话题中已有的历史快照仍可正常读取展示。',
         open: false,
         fields: [
             switchField('enableContextCompaction', {

@@ -90,16 +90,14 @@ test('attachments count their extracted text and images', () => {
     assert.equal(measured.total, Math.ceil(11 / 3) + 765);
 });
 
-test('compaction triggers on provider usage but not when the fixed part alone is over budget', () => {
+test('frontend compaction trigger stays retired even when provider usage exceeds budget', () => {
     const config = { contextTokenLimit: 1000, systemPrompt: '' };
     const conversation = inputTokens => [
         { id: 'u1', role: 'user', content: 'x'.repeat(1500) },
         { id: 'a1', role: 'assistant', content: 'ok', contextUsage: { inputTokens } },
     ];
-    // 500 个估算 token 的历史 + 450 的固定开销：超过 850 的阈值，压缩历史有效。
-    assert.equal(shouldCompactContext(conversation(950), config, ''), true);
+    assert.equal(shouldCompactContext(conversation(950), config, ''), false);
     assert.equal(shouldCompactContext(conversation(700), config, ''), false);
-    // 固定开销 1500 - 500 = 1000 已超过阈值，压缩历史无法降到预算内，不再每轮重压。
     assert.equal(shouldCompactContext(conversation(1500), config, ''), false);
 });
 
@@ -149,19 +147,18 @@ test('the stream bridge carries end-event usage into the terminal', async () => 
     await bridge.dispose();
 });
 
-test('sends outside the full preflight are refused when the measured context exceeds the limit', async () => {
+test('sends outside the full preflight are never locally refused when frontend compaction is retired', async () => {
     const { assertContextWithinLimit } = await import('../modules/chat/contextCompactionService.js');
     const history = [
         { id: 'u1', role: 'user', content: 'x'.repeat(300) },
         { id: 'a1', role: 'assistant', content: 'ok', contextUsage: { inputTokens: 900, prefixEstimate: 100 } },
     ];
     assert.doesNotThrow(() => assertContextWithinLimit(history, { contextTokenLimit: 1000 }, 'abc'));
-    assert.throws(() => assertContextWithinLimit(history, { contextTokenLimit: 1000 }, 'y'.repeat(600)), /估算 1101 token，超过上限 1000/);
-    // 没有设置上限时不检查。
+    assert.doesNotThrow(() => assertContextWithinLimit(history, { contextTokenLimit: 1000 }, 'y'.repeat(600)));
     assert.doesNotThrow(() => assertContextWithinLimit(history, {}, 'y'.repeat(60000)));
 });
 
-test('the send preflight counts server-side overhead known from provider usage', async () => {
+test('the send preflight counts server-side overhead known from provider usage without blocking backend compaction', async () => {
     const { preflightContextSend } = await import('../modules/chat/contextCompactionService.js');
     const electronAPI = {};
     const history = [
@@ -173,26 +170,23 @@ test('the send preflight counts server-side overhead known from provider usage',
         electronAPI, agentConfig: { contextTokenLimit, systemPrompt: 'sys', ...extra }, context: { agentId: 'x', topicId: 't' },
         history, pendingMessage,
     });
-    // 客户端能看到的文本只有十几个 token，但上一轮上游实际收到了 5000。
     assert.equal((await run(100000)).tokens >= 5000, true);
-    // 不可压缩的部分已经超过上限：直接报错，不白白发起压缩。
-    await assert.rejects(run(4000), /超过上限 4000/);
-    // 设了消息窗口时只发送部分历史，整段话题的用量基准不适用。
+    const oversized = await run(4000);
+    assert.equal(oversized.shouldCompact, false);
+    assert.ok(oversized.tokens >= 5000);
     assert.ok((await run(4000, { contextMessageWindowSize: 1 })).tokens < 100);
 });
 
-test('message window: the hard check measures only the messages that will be sent', async () => {
+test('message window: assertContextWithinLimit remains non-blocking for backend-managed compaction', async () => {
     const { assertContextWithinLimit } = await import('../modules/chat/contextCompactionService.js');
     const history = [];
     for (let i = 0; i < 40; i++) {
         history.push({ role: 'user', content: 'q'.repeat(288) });
         history.push({ role: 'assistant', content: 'a'.repeat(288), contextUsage: { inputTokens: 5000 + i * 200 } });
     }
-    // The whole topic is far over the limit, with or without the provider count.
-    assert.throws(() => assertContextWithinLimit(history, { contextTokenLimit: 3000 }, 'next'), /超过上限 3000/);
-    // Only the newest 10 messages are sent: about 1000 tokens.
+    assert.doesNotThrow(() => assertContextWithinLimit(history, { contextTokenLimit: 3000 }, 'next'));
     assert.doesNotThrow(() => assertContextWithinLimit(history, { contextTokenLimit: 3000, contextMessageWindowSize: 10 }, 'next'));
-    assert.throws(() => assertContextWithinLimit(history, { contextTokenLimit: 800, contextMessageWindowSize: 10 }, 'next'), /超过上限 800/);
+    assert.doesNotThrow(() => assertContextWithinLimit(history, { contextTokenLimit: 800, contextMessageWindowSize: 10 }, 'next'));
 });
 
 test('provider count below the local estimate scales the covered messages instead of ignoring it', async () => {

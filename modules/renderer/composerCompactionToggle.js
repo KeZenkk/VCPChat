@@ -1,8 +1,7 @@
 /**
- * 聊天输入栏 VCP 压缩快速开关按钮控制器。
- * 读写全局设置中的 `enableVcpCompaction`（默认 true），关闭时同时：
- * 1. 禁用 VCPChat 前端上下文压缩；
- * 2. 通过 `vcpchatExtensions.vcpCompaction: false` 与 `X-VCP-Compaction: off` 通知 VCPToolBox 跳过纯后端压缩。
+ * 聊天输入栏 VCP 后端压缩快速开关按钮控制器。
+ * 读写全局设置中的 `enableVcpCompaction`（默认 true），关闭时通过
+ * `vcpchatExtensions.vcpCompaction: false` 与 `X-VCP-Compaction: off` 通知 VCPToolBox 跳过纯后端压缩。
  */
 
 export function isVcpCompactionEnabled(settings) {
@@ -37,8 +36,8 @@ export function mountComposerCompactionToggle({
         button.classList.toggle('is-compaction-enabled', on);
         button.classList.toggle('is-compaction-disabled', !on);
         const label = on
-            ? 'VCP 压缩：已开启（点击快速关闭，适配反代模型）'
-            : 'VCP 压缩：已关闭（前后端同步绕过，点击重新开启）';
+            ? 'VCP 压缩：已开启（后端自动压缩，点击快速关闭）'
+            : 'VCP 压缩：已关闭（已通知服务端绕过，点击重新开启）';
         button.title = label;
         button.setAttribute('aria-label', label);
     };
@@ -66,7 +65,7 @@ export function mountComposerCompactionToggle({
                     if (!disposed && pendingEnabled === null) {
                         render(target);
                         notify?.(
-                            target ? 'VCP 压缩已开启' : 'VCP 压缩已关闭（前后端同步绕过）',
+                            target ? 'VCP 后端压缩已开启' : 'VCP 后端压缩已关闭（服务端已绕过）',
                             'info'
                         );
                     }

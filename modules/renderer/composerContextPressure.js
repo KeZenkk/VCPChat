@@ -21,8 +21,7 @@ import {
     effectiveContextHistory,
     isContextCheckpoint,
 } from '../chat/contextCompactionState.js';
-import { normalizeAgentContextWindowSize } from '../chat/chatContextPipeline.js';
-import { hasHostedFcActivity, resolveCompactionBudget } from '../chat/forgeCompaction/index.js';
+import { normalizeAgentContextWindowSize, selectAgentContextHistory } from '../chat/chatContextPipeline.js';
 import { isVcpCompactionEnabled } from './composerCompactionToggle.js';
 
 export const PRESSURE_RING_RADIUS = 8;
@@ -289,7 +288,7 @@ export function computeContextPressureSnapshot({
     const itemType = selectedItem?.type ?? null;
     const hasConversation = Boolean(itemId && topicId && (itemType === 'agent' || itemType === 'group'));
     const compactionEnabled = isVcpCompactionEnabled(settings);
-    const localAutoCompactionEnabled = compactionEnabled && settings?.enableContextCompaction !== false;
+    const localAutoCompactionEnabled = false;
 
     if (!hasConversation) {
         return {
@@ -455,16 +454,11 @@ export function computeContextPressureSnapshot({
     let hostedFcCapTokens = null;
 
     if (limit !== null) {
-        const effectiveForFc = effectiveContextHistory(workingHistory);
-        hostedFc = hasHostedFcActivity(effectiveForFc);
-        const budget = resolveCompactionBudget({
-            ...(settings && typeof settings === 'object' ? settings : {}),
-            limit,
-            hasHostedFcActivity: hostedFc,
-        });
-        remindTokens = budget.remindTokens;
-        autoCompactTokens = budget.autoCompactTokens;
-        hostedFcCapTokens = budget.hostedFcCapTokens;
+        remindTokens = Math.min(Math.round(limit * 0.7), 260_000);
+        const serverTrigger = Number(current?.checkpoint?.triggerTokens);
+        autoCompactTokens = Number.isFinite(serverTrigger) && serverTrigger > 0
+            ? Math.round(serverTrigger)
+            : null;
         reincarnateTokens = limit >= FORCE_REINCARNATE_TOKENS ? FORCE_REINCARNATE_TOKENS : null;
     }
 
@@ -488,24 +482,6 @@ export function computeContextPressureSnapshot({
         : (windowRatio !== null
             ? formatPressurePercent(windowRatio)
             : (totalTokens > 0 ? formatTokenCount(totalTokens) : '0'));
-
-    const effectiveNonEmpty = effectiveCount > 0;
-    const singleCheckpointOnly = effectiveCount === 1
-        && effectiveContextHistory(rawHistory).length === 1
-        && isContextCheckpoint(effectiveContextHistory(rawHistory)[0]);
-
-    let compactDisabledReason = '';
-    if (itemType !== 'agent') {
-        compactDisabledReason = '当前为群聊，手动压缩仅支持单聊话题';
-    } else if (!compactionEnabled) {
-        compactDisabledReason = 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮';
-    } else if (isCompacting) {
-        compactDisabledReason = '正在压缩当前会话上下文…';
-    } else if (liveMatchesScope) {
-        compactDisabledReason = '请等待当前回复结束后再压缩';
-    } else if (!effectiveNonEmpty || singleCheckpointOnly) {
-        compactDisabledReason = '暂无可压缩的有效历史消息';
-    }
 
     return {
         hasConversation,
@@ -545,8 +521,10 @@ export function computeContextPressureSnapshot({
         checkpointCount,
         messageCount: rawHistory.length,
         effectiveMessageCount: effectiveCount,
-        canCompact: compactDisabledReason === '',
-        compactDisabledReason,
+        canCompact: false,
+        compactDisabledReason: !compactionEnabled
+            ? 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮'
+            : '前端手动压缩已退役，由 VCPToolBox 后端自动接管',
         promptCache: computePromptCacheStats(
             liveMatchesScope && liveStream?.messageId
                 ? rawHistory.filter(msg => msg?.id !== liveStream.messageId)
@@ -792,9 +770,10 @@ export function mountComposerContextPressure({
             popover.cacheVal.textContent = '--';
             popover.cacheVal.dataset.cacheLevel = 'none';
             popover.extraNote.hidden = true;
+            popover.compactBtn.hidden = true;
             popover.compactBtn.disabled = true;
             popover.compactBtn.title = snapshot.compactDisabledReason;
-            popover.compactBtn.textContent = '立即压缩';
+            popover.compactBtn.textContent = '后端自动压缩';
             return;
         }
 
@@ -940,12 +919,10 @@ export function mountComposerContextPressure({
             popover.extraNote.hidden = true;
         }
 
-        const busy = snapshot.isCompacting || manualCompactRunning;
-        popover.compactBtn.textContent = busy ? '压缩中…' : '立即压缩';
-        popover.compactBtn.disabled = busy || !snapshot.canCompact || typeof onCompact !== 'function';
-        popover.compactBtn.title = snapshot.canCompact
-            ? '立即触发当前会话的 T2 归并蒸馏压缩'
-            : snapshot.compactDisabledReason;
+        popover.compactBtn.hidden = true;
+        popover.compactBtn.disabled = true;
+        popover.compactBtn.textContent = '后端自动压缩';
+        popover.compactBtn.title = snapshot.compactDisabledReason;
     };
 
     const render = () => {

@@ -8,7 +8,6 @@ const { WorkspaceResolver } = require('./workspace');
 const { IndexerClient, resolveDefaultBinaryPath, resolveNativePath } = require('./indexerClient');
 const { RustProjectStore } = require('./rustStore');
 const { createNativeService } = require('./nativeService');
-const { COMPACTED_COMMANDS, handleCompactedCommand } = require('./compactedArchive');
 const sessionBinding = require('./sessionBinding');
 const ES = require('./evalSymbol');
 const A = require('./args');
@@ -272,9 +271,6 @@ function processToolCall(args = {}, executionContext = {}) {
         const details = { command: 'CreateWorkspace', workspace, created, maid: names[0] };
         return { content: [{ type: 'text', text: JSON.stringify(details) }], details };
     });
-    if (COMPACTED_COMMANDS.has(command)) {
-        return handleCompactedCommand(command, args, executionContext);
-    }
     const rawId = A.str(fields, 'projectId', 'project', 'id');
     const capsuleId = A.str(fields, 'capsuleId', 'capsule');
     const admit = async () => {
