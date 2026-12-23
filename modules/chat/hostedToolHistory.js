@@ -139,7 +139,7 @@ export function splitHostedAssistantTurns(segments) {
     return turns;
 }
 
-function pairCompleteNativeResults(toolCalls, toolResults) {
+function pairCompleteNativeResults(toolCalls, toolResults, { restoreArchive = false } = {}) {
     if (!Array.isArray(toolCalls) || !toolCalls.length || !Array.isArray(toolResults) || !toolResults.length) {
         return null;
     }
@@ -149,8 +149,12 @@ function pairCompleteNativeResults(toolCalls, toolResults) {
             return null;
         }
         if (byId.has(item.tool_call_id)) return null;
-        byId.set(item.tool_call_id, item.content);
+        // Local full replay must not depend on a short-lived backend page or an earlier delta.
+        const archive = item.archive_content;
+        const useArchive = restoreArchive && (typeof archive === 'string' || Array.isArray(archive));
+        byId.set(item.tool_call_id, useArchive ? archive : item.content);
     }
+    if (byId.size !== toolCalls.length || new Set(toolCalls.map(c => c?.id)).size !== toolCalls.length) return null;
     const paired = [];
     for (const call of toolCalls) {
         if (!call?.id || !byId.has(call.id)) return null;
@@ -159,8 +163,32 @@ function pairCompleteNativeResults(toolCalls, toolResults) {
     return paired;
 }
 
+function isExplicitHistoryCall(call) {
+    if (call?.function?.name !== 'vcptools') return true;
+    const raw = call.function.arguments;
+    try {
+        const args = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        // An opaque/unknown call cannot be safely classified as ordinary VCP history.
+        if (!args || typeof args !== 'object' || !args.tool_name) return true;
+        return typeof args.ink === 'string' && args.ink.trim() === 'mark_history';
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        return true;
+    }
+}
+
+function statusReceipt(receipt, count) {
+    // Old receipts may contain full visible output from an earlier setting. Only keep the status footer.
+    const start = '[本轮工具调用摘要:]';
+    const stop = '[本轮工具调用摘要结束]';
+    const i = receipt.lastIndexOf(start);
+    const j = receipt.lastIndexOf(stop);
+    if (i >= 0 && j > i && j - i <= 4096) return receipt.slice(i, j + stop.length);
+    return start + ' 已封存 ' + count + ' 条历史工具回执（非待执行指令）。' + stop;
+}
+
 /** Replay prose and sealed receipts; native call IDs replay only when intact & enabled. */
-export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNativeFc = false } = {}) {
+export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNativeFc = false, summariesOnly = false } = {}) {
     if (message?.role !== 'assistant' || !Array.isArray(message.assistantSegments)) return [message];
     const { assistantSegments, ...base } = message;
     delete base.tool_calls;
@@ -173,8 +201,25 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
     let hasAssistant = false;
     for (const { content, receipt, tool_calls, reasoning_content, tool_results } of splitHostedAssistantTurns(assistantSegments)) {
         const nativeResults = preserveNativeFc && !onSealedCalls
-            ? pairCompleteNativeResults(tool_calls, tool_results)
+            ? pairCompleteNativeResults(tool_calls, tool_results, { restoreArchive: true })
             : null;
+        // Only project a completed transaction. Never rewrite the stored segments or a compression audit.
+        if (tool_calls && nativeResults && summariesOnly) {
+            const keep = tool_calls.map(call => isExplicitHistoryCall(call));
+            if (!keep.every(Boolean)) {
+                const retained = tool_calls.filter((_, i) => keep[i]);
+                if (content.trim() || retained.length || (!hasAssistant && base.attachments?.length)) {
+                    // Changed call sets must not inherit the original batch's reasoning signature.
+                    projected.push({ ...base, content: content.trim() ? content : '',
+                        ...(retained.length ? { tool_calls: retained } : {}),
+                        ...(hasAssistant ? { attachments: [] } : {}) });
+                    hasAssistant = true;
+                }
+                projected.push(...nativeResults.filter((_, i) => keep[i]));
+                projected.push({ role: 'user', content: statusReceipt(receipt, tool_calls.length) });
+                continue;
+            }
+        }
         if (tool_calls && nativeResults) {
             projected.push({
                 ...base,
@@ -191,13 +236,15 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
             projected.push({
                 ...base,
                 content,
-                ...(!onSealedCalls && reasoning_content ? { reasoning_content } : {}),
+                ...(!onSealedCalls && !(summariesOnly && tool_calls) && reasoning_content ? { reasoning_content } : {}),
                 ...(hasAssistant ? { attachments: [] } : {}),
             });
             hasAssistant = true;
         }
         if (tool_calls) {
-            const entry = { role: 'user', content: receipt };
+            // A damaged native batch may contain old visible output; do not bypass the off policy.
+            const entry = { role: 'user', content: summariesOnly && !onSealedCalls
+                ? statusReceipt(receipt, tool_calls.length) : receipt };
             onSealedCalls?.(tool_calls, entry);
             projected.push(entry);
         }

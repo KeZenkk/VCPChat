@@ -142,6 +142,7 @@ export const advancedFeaturesSection = section('advanced-features', '高级功�
     }),
     switchField('enableVcpToolInjection', {
         label: '开启VCP工具信息注入上下文',
+        hint: '关闭时，托管原生工具本轮可用，跨轮只带状态摘要和显式 mark_history 的配对结果；完整记录仍保存在本地。开启则回放完整配对，可能增加窗口占用。',
         rowStyle: 33,
     }),
     switchField('enableThoughtChainInjection', {

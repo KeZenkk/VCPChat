@@ -1159,7 +1159,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
     if (globalSettingsVal?.enableContextCompaction === true && currentSelectedItemVal.type === 'agent') {
         // 先检查再截断历史：超出上限时不动现有回复。
         try {
-            assertContextWithinLimit(historyForRegeneration, currentSelectedItemVal.config || currentSelectedItemVal);
+            assertContextWithinLimit(historyForRegeneration, currentSelectedItemVal.config || currentSelectedItemVal, '', globalSettingsVal);
         } catch (error) {
             uiHelper.showToastNotification(`重新生成未启动：${error.message}`, 'error');
             return;
@@ -1495,7 +1495,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             ...(admissionToken ? { admissionToken } : {}),
         };
         const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
-            electronAPI, tavernEngine: ownerWindow.TavernRulesEngine, agentConfig,
+            electronAPI, tavernEngine: ownerWindow.TavernRulesEngine, agentConfig, settings: globalSettingsVal,
             history: historyForRegeneration, context,
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
             buildMessageContent: buildRegenerationContent,

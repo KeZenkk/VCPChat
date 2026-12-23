@@ -257,7 +257,7 @@ export function computeContextPressureSnapshot({
     // including when the current history happens to fit in the window.
     const measured = measureContextTokens(windowSize > 0
         ? retained.map(({ contextUsage, ...entry }) => entry)
-        : retained, systemPrompt);
+        : retained, systemPrompt, settings);
 
     const liveStreamTokens = liveMatchesScope
         ? estimateTextTokens(typeof liveStream.text === 'string' ? liveStream.text : '')
@@ -267,7 +267,10 @@ export function computeContextPressureSnapshot({
         : 0;
 
     const draftTokens = draft ? estimateDraftTokens(draft) : 0;
-    const current = itemType === 'agent' && !windowSize && report &&
+    const completed = liveMatchesScope ? null : effective.at(-1);
+    const finishedTools = completed?.assistantSegments?.some?.(s => s?.tool_results?.length);
+    // An in-loop report includes receipts no longer present after sealing. Keep it for live display only.
+    const current = !(finishedTools && settings?.enableVcpToolInjection === false) && itemType === 'agent' && !windowSize && report &&
         (liveMatchesScope ? liveStream.messageId : effective.at(-1)?.id) === report.messageId ? report : null;
     const increment = liveMatchesScope && current ? Math.max(0, liveStreamTokens - (current.offset || 0)) : 0;
     const baseTokens = current ? current.total + increment : Math.max(0, Number(measured?.total) || 0);
@@ -332,6 +335,7 @@ export function computeContextPressureSnapshot({
         historyTokens,
         draftTokens,
         report: current,
+        ...(finishedTools && completed.contextUsage?.peakInputTokens ? { previousToolUsage: completed.contextUsage } : {}),
         liveStreamTokens: current ? increment : liveStreamTokens,
         limit,
         windowRatio,
@@ -356,9 +360,11 @@ function buildButtonSummary(snapshot) {
     }
     const sourceText = snapshot.source === 'checkpoint' ? '存档后估算'
         : snapshot.source === 'provider_usage' ? '上游实报' : '本地估算';
+    const prev = snapshot.previousToolUsage;
+    const hopInfo = prev ? ' · 上轮输入 首跳 ' + prev.inputTokens + ' / 末跳 ' + prev.lastInputTokens + ' / 峰值 ' + prev.peakInputTokens + '；当前为下轮估算' : '';
     const compactState = snapshot.isCompacting
         ? ' · 正在压缩'
-        : (!snapshot.compactionEnabled ? ' · 压缩已关闭' : '');
+        : (!snapshot.compactionEnabled ? ' · 压缩已关闭' : '') + hopInfo;
     if (snapshot.limit !== null) {
         const pct = formatPressurePercent(snapshot.windowRatio, { precise: true });
         return `上下文压力 ${pct}（${snapshot.levelLabel}）· ${formatTokenCount(snapshot.totalTokens)} / ${formatTokenCount(snapshot.limit)} tokens（${sourceText}${compactState}）· 点击查看详情`;
@@ -599,6 +605,11 @@ export function mountComposerContextPressure({
 
         popover.sourceVal.textContent = snapshot.source === 'checkpoint' ? '存档后估算'
             : snapshot.source === 'provider_usage' ? '上游实报锚定' : '本地算法估算';
+        if (snapshot.previousToolUsage) {
+            const u = snapshot.previousToolUsage;
+            popover.sourceVal.textContent += ' · 上轮输入 首跳 ' + formatTokenCount(u.inputTokens)
+                + ' / 末跳 ' + formatTokenCount(u.lastInputTokens) + ' / 峰值 ' + formatTokenCount(u.peakInputTokens);
+        }
         popover.fixedVal.textContent = `${formatTokenCount(snapshot.fixedTokens)} tokens`;
         const cpHint = snapshot.checkpointCount > 0 ? ` · ${snapshot.checkpointCount} 压缩点` : '';
         popover.historyVal.textContent = `${formatTokenCount(snapshot.historyTokens)} (${snapshot.effectiveMessageCount}条${cpHint})`;

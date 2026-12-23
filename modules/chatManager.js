@@ -459,7 +459,7 @@ export const chatManager = (() => {
         const scope = { itemId: agentId, itemType: 'agent', topicId };
         if (isContextCompacting(scope)) throw new Error('上下文正在压缩，心流心跳已挂起');
         if (globalSettingsRef.get().enableContextCompaction === true
-            && shouldCompactContext(history, agentConfig, prompt)) {
+            && shouldCompactContext(history, agentConfig, prompt, globalSettingsRef.get())) {
             const result = await contextCompactionService.compact({
                 scope, history, settings: globalSettingsRef.get(),
                 onCommitted: async () => {
@@ -469,10 +469,10 @@ export const chatManager = (() => {
                     }
                 },
             });
-            assertContextWithinLimit(result.history, agentConfig, prompt);
+            assertContextWithinLimit(result.history, agentConfig, prompt, globalSettingsRef.get());
             return effectiveContextHistory(result.history);
         }
-        if (globalSettingsRef.get().enableContextCompaction === true) assertContextWithinLimit(history, agentConfig, prompt);
+        if (globalSettingsRef.get().enableContextCompaction === true) assertContextWithinLimit(history, agentConfig, prompt, globalSettingsRef.get());
         return effectiveContextHistory(history);
     }
 
@@ -2708,7 +2708,7 @@ export const chatManager = (() => {
             : (Array.isArray(request?.contextHistory) ? request.contextHistory : []);
         if (!existingCheckpoint && globalSettings.enableContextCompaction === true) {
             const preflight = afterCompaction => preflightContextSend({
-                electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction,
+                electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction, settings: globalSettings,
                 history: sendHistoryRef.get(), pendingMessage: userMessage,
                 extraContextHistory: getExtraContextHistory(),
             });

@@ -17,6 +17,9 @@ export function normalizeContextUsage(usage, prefixEstimate) {
         inputTokens,
         ...(outputTokens !== undefined ? { outputTokens } : {}),
         ...(prefix !== undefined ? { prefixEstimate: prefix } : {}),
+        ...(['full','summary'].includes(usage.toolReplay) ? { toolReplay: usage.toolReplay } : {}),
+        ...(tokenCount(usage.lastInputTokens) > 0 ? { lastInputTokens: tokenCount(usage.lastInputTokens) } : {}),
+        ...(tokenCount(usage.peakInputTokens) > 0 ? { peakInputTokens: tokenCount(usage.peakInputTokens) } : {}),
     };
 }
 const isTemporaryContext = context => (
@@ -126,7 +129,7 @@ export function createStreamTransientHistory({ repository, currentHistory } = {}
             }
             // 上游报告的用量是压缩触发的计数基准；没有时显式清空，重生成不会沿用旧回复的用量。
             // 同时记下它覆盖的消息的本地估算，之后编辑或删除前文时据此修正。
-            message.contextUsage = normalizeContextUsage(usage, estimateHistoryPrefixTokens(history, index));
+            message.contextUsage = normalizeContextUsage(usage, estimateHistoryPrefixTokens(history, index, usage?.toolReplay));
             if (message.isGroupMessage) {
                 message.name = context?.agentName || message.name;
                 message.agentId = context?.agentId || message.agentId;

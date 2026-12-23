@@ -216,7 +216,7 @@ export function setupEventListeners(deps) {
         }
 
         if (globalSettings.enableContextCompaction === true
-            && shouldCompactContext(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt)) {
+            && shouldCompactContext(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings)) {
             try {
                 await chatManager.compactContext();
                 if (refs.currentSelectedItem.get()?.id !== currentSelectedItem.id
@@ -229,7 +229,7 @@ export function setupEventListeners(deps) {
         }
         if (globalSettings.enableContextCompaction === true) {
             try {
-                assertContextWithinLimit(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt);
+                assertContextWithinLimit(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings);
             } catch (error) {
                 uiHelperFunctions.showToastNotification(`续写未发送：${error.message}`, 'error');
                 return;
@@ -264,7 +264,7 @@ export function setupEventListeners(deps) {
         try {
             const agentConfig = currentSelectedItem.config || currentSelectedItem;
             const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
-                electronAPI: chatAPI, agentConfig,
+                electronAPI: chatAPI, agentConfig, settings: globalSettings,
                 history: currentChatHistory.filter(msg => msg.id !== thinkingMessage.id),
                 context: { agentId: currentSelectedItem.id, topicId: currentTopicId },
                 temporaryPrompt,
