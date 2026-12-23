@@ -1,10 +1,15 @@
-import { createPressureReports, renderInputSources } from './contextPressureReport.js';
+import {
+    createFixedBaselineStore,
+    createPressureReports,
+    extractReportSystemTokens,
+    renderInputSources,
+} from './contextPressureReport.js';
 /**
  * 聊天输入栏「动态上下文压力」图标与详情浮卡控制器。
  *
  * 计量口径与 VCPChat 发送前压缩判断 100% 同源：
  * - 复用 `measureContextTokens`（优先锚定最近一条 assistant 的上游实报 usage，再叠加之后增量与本地估算）；
- * - 对齐 `shouldCompactContext` 的 `limit * 0.85` 自动压缩触发阈值与 `enableContextCompaction` 开关；
+ * - 复用 `resolveCompactionBudget`（准确反映自动压缩线、提醒线及托管工具 350K 封顶）；
  * - 实时叠加当前话题的流式增长文本/工具调用与未发送草稿/附件估算。
  */
 
@@ -16,16 +21,18 @@ import {
     effectiveContextHistory,
     isContextCheckpoint,
 } from '../chat/contextCompactionState.js';
-import { normalizeAgentContextWindowSize, selectAgentContextHistory } from '../chat/chatContextPipeline.js';
+import { normalizeAgentContextWindowSize } from '../chat/chatContextPipeline.js';
+import { hasHostedFcActivity, resolveCompactionBudget } from '../chat/forgeCompaction/index.js';
+import { isVcpCompactionEnabled } from './composerCompactionToggle.js';
 
 export const PRESSURE_RING_RADIUS = 8;
 export const PRESSURE_RING_CIRCUMFERENCE = 2 * Math.PI * PRESSURE_RING_RADIUS;
-export const AUTO_COMPACT_RATIO = 0.85;
-export const REMIND_RATIO = 0.65;
+export const FORCE_REINCARNATE_TOKENS = 390_000;
 
 const IMAGE_TOKEN_ESTIMATE = 765;
 const IMAGE_ATTACHMENT_RE = /^image\//i;
 const FAST_DRAFT_ESTIMATE_THRESHOLD = 200_000;
+const SERVER_MACRO_PLACEHOLDER_RE = /\{\{[^{}\r\n]+\}\}/;
 
 const LEVEL_META = Object.freeze({
     idle: Object.freeze({ label: '待命', shortLabel: '空闲' }),
@@ -83,9 +90,7 @@ export function estimateDraftTokens({ text = '', attachments = [] } = {}) {
         for (const attachment of attachments) {
             if (!attachment || typeof attachment !== 'object') continue;
             const data = attachment._fileManagerData || attachment;
-            const name = attachment.name || attachment.originalName || attachment.file?.name
-                || data.name || data.originalName || '';
-            const mimeType = data.type || attachment.type || attachment.file?.type || data.fileType || '';
+            const name = attachment.name || data.name || '';
             const extracted = data.extractedText || attachment.extractedText || '';
             if (name || extracted) {
                 const combined = `${name}${extracted}`;
@@ -93,12 +98,10 @@ export function estimateDraftTokens({ text = '', attachments = [] } = {}) {
                     ? Math.ceil((combined.length * 1.35) / 3)
                     : estimateTextTokens(combined);
             }
-            const frames = Array.isArray(data.imageFrames) && data.imageFrames.length > 0
-                ? data.imageFrames
-                : attachment.imageFrames;
+            const frames = data.imageFrames || attachment.imageFrames;
             if (Array.isArray(frames) && frames.length > 0) {
                 tokens += frames.length * IMAGE_TOKEN_ESTIMATE;
-            } else if (IMAGE_ATTACHMENT_RE.test(String(mimeType))) {
+            } else if (IMAGE_ATTACHMENT_RE.test(String(attachment.type || data.type || ''))) {
                 tokens += IMAGE_TOKEN_ESTIMATE;
             }
         }
@@ -116,7 +119,25 @@ function unboundedFillRatio(tokens) {
 }
 
 /**
- * 依据真实窗口占比与自动压缩线判定压力等级。
+ * 将前缀缓存命中率格式化为紧凑百分比。
+ * 严格小于 100% 时封顶 99% / 99.9%，避免 99.7% 被四舍五入虚报为 100%。
+ */
+export function formatCacheHitPercent(ratio, { precise = false } = {}) {
+    const n = Number(ratio);
+    if (!Number.isFinite(n) || n <= 0) return '0%';
+    if (n >= 1) return '100%';
+    const pct = n * 100;
+    if (pct > 0 && pct < 1) return precise ? `${Math.max(0.1, Number(pct.toFixed(1)))}%` : '<1%';
+    if (precise) {
+        const capped = Math.min(99.9, Number(pct.toFixed(1)));
+        return `${capped.toFixed(1).replace(/\.0$/, '')}%`;
+    }
+    return `${Math.min(99, Math.round(pct))}%`;
+}
+
+/**
+ * 依据真实窗口占比与压缩预算判定压力等级。
+ * 对齐 VCP 双端水位：350K 自动压缩线触发高压预警，390K 强制重生线触发深红临界。
  */
 export function resolvePressureLevel({
     hasConversation = false,
@@ -124,6 +145,7 @@ export function resolvePressureLevel({
     limit = null,
     remindTokens = null,
     autoCompactTokens = null,
+    reincarnateTokens = null,
     compactionEnabled = true,
 } = {}) {
     if (!hasConversation) return 'idle';
@@ -136,12 +158,20 @@ export function resolvePressureLevel({
     const windowRatio = totalTokens / limit;
     const effectiveAuto = Number.isFinite(autoCompactTokens) && autoCompactTokens > 0
         ? autoCompactTokens
-        : Math.floor(limit * AUTO_COMPACT_RATIO);
+        : Math.floor(limit * 0.85);
     const effectiveRemind = Number.isFinite(remindTokens) && remindTokens > 0
         ? remindTokens
-        : Math.floor(limit * REMIND_RATIO);
+        : Math.min(effectiveAuto, 260_000);
+    const effectiveReincarnate = Number.isFinite(reincarnateTokens) && reincarnateTokens > 0
+        ? reincarnateTokens
+        : (limit >= FORCE_REINCARNATE_TOKENS ? FORCE_REINCARNATE_TOKENS : null);
 
-    if (windowRatio >= 0.88 || totalTokens >= limit) {
+    if (
+        windowRatio >= 0.88
+        || totalTokens >= limit
+        || (effectiveReincarnate !== null && totalTokens >= effectiveReincarnate)
+        || (compactionEnabled && totalTokens >= Math.max(Math.round(effectiveAuto * 1.15), Math.round(limit * 0.85)))
+    ) {
         return 'critical';
     }
     if (
@@ -154,6 +184,85 @@ export function resolvePressureLevel({
         return 'warm';
     }
     return 'cool';
+}
+
+/**
+ * 统计会话内上游实报的前缀缓存（Prompt Cache）命中情况。
+ * 兼容 OpenAI/Gemini/DeepSeek（prompt_tokens 已含缓存）与 Anthropic/反代（cached > input 时自动兜底分母）。
+ */
+export function computePromptCacheStats(history = [], liveUsage = null) {
+    const list = Array.isArray(history) ? history : [];
+    let reportedTurns = 0;
+    let sessionCachedTokens = 0;
+    let sessionInputTokens = 0;
+    let lastCachedTokens = null;
+    let lastInputTokens = null;
+    let lastCacheCreationTokens = 0;
+
+    const recordUsage = (usage) => {
+        if (!usage || typeof usage !== 'object') return;
+        const rawInput = Number(usage.cacheInputTokens ?? usage.inputTokens);
+        const rawCached = usage.cachedInputTokens;
+        if (!Number.isFinite(rawInput) || rawInput <= 0) return;
+        const parsedCached = (rawCached !== undefined && rawCached !== null) ? Number(rawCached) : 0;
+        const cached = Number.isFinite(parsedCached) && parsedCached >= 0 ? Math.round(parsedCached) : 0;
+        const rawCreation = Number(usage.cacheCreationTokens);
+        const creation = Number.isFinite(rawCreation) && rawCreation > 0 ? Math.round(rawCreation) : 0;
+        const denom = cached > rawInput ? (rawInput + cached + creation) : rawInput;
+        if (denom <= 0) return;
+        reportedTurns++;
+        sessionCachedTokens += cached;
+        sessionInputTokens += denom;
+        lastCachedTokens = cached;
+        lastInputTokens = denom;
+        lastCacheCreationTokens = creation;
+    };
+
+    for (const msg of list) {
+        if (msg?.role !== 'assistant' || !msg.contextUsage || typeof msg.contextUsage !== 'object') continue;
+        recordUsage(msg.contextUsage);
+    }
+    if (liveUsage && typeof liveUsage === 'object') {
+        recordUsage(liveUsage);
+    }
+
+    if (reportedTurns === 0 || lastInputTokens === null || lastInputTokens <= 0) {
+        return {
+            available: false,
+            reportedTurns: 0,
+            lastCachedTokens: null,
+            lastInputTokens: null,
+            lastCacheCreationTokens: 0,
+            lastHitRatio: null,
+            sessionCachedTokens: 0,
+            sessionInputTokens: 0,
+            sessionHitRatio: null,
+            level: 'none',
+            sessionLevel: 'none',
+        };
+    }
+
+    const lastHitRatio = Math.max(0, Math.min(1, lastCachedTokens / lastInputTokens));
+    const sessionHitRatio = sessionInputTokens > 0
+        ? Math.max(0, Math.min(1, sessionCachedTokens / sessionInputTokens))
+        : lastHitRatio;
+    const toCacheLevel = ratio => (ratio >= 0.7 ? 'high' : (ratio >= 0.3 ? 'mid' : 'low'));
+    const level = toCacheLevel(lastHitRatio);
+    const sessionLevel = toCacheLevel(sessionHitRatio);
+
+    return {
+        available: true,
+        reportedTurns,
+        lastCachedTokens,
+        lastInputTokens,
+        lastCacheCreationTokens,
+        lastHitRatio,
+        sessionCachedTokens,
+        sessionInputTokens,
+        sessionHitRatio,
+        level,
+        sessionLevel,
+    };
 }
 
 function matchesLiveConversation(stream, item, topicId) {
@@ -172,14 +281,15 @@ export function computeContextPressureSnapshot({
     settings = {},
     liveStream = null,
     report = null,
+    fixedBaseline = null,
     draft = null,
     isCompacting = false,
-    compactionBlockReason = '',
 } = {}) {
     const itemId = selectedItem?.id ?? null;
     const itemType = selectedItem?.type ?? null;
     const hasConversation = Boolean(itemId && topicId && (itemType === 'agent' || itemType === 'group'));
-    const compactionEnabled = Boolean(settings?.enableContextCompaction);
+    const compactionEnabled = isVcpCompactionEnabled(settings);
+    const localAutoCompactionEnabled = compactionEnabled && settings?.enableContextCompaction !== false;
 
     if (!hasConversation) {
         return {
@@ -201,8 +311,16 @@ export function computeContextPressureSnapshot({
             fillRatio: 0,
             remindTokens: null,
             autoCompactTokens: null,
+            reincarnateTokens: null,
+            reincarnateReached: false,
+            hostedFc: false,
+            hostedFcCapTokens: null,
             source: 'estimate',
+            baselineApplied: false,
+            hasUnexpandedSystemMacros: false,
+            calibratedFixedTokens: null,
             compactionEnabled,
+            localAutoCompactionEnabled,
             isCompacting: Boolean(isCompacting),
             isStreaming: false,
             checkpointCount: 0,
@@ -210,6 +328,7 @@ export function computeContextPressureSnapshot({
             effectiveMessageCount: 0,
             canCompact: false,
             compactDisabledReason: '请先打开一个单聊话题',
+            promptCache: computePromptCacheStats([]),
         };
     }
 
@@ -223,7 +342,16 @@ export function computeContextPressureSnapshot({
         if (isContextCheckpoint(msg)) checkpointCount++;
     }
 
-    const liveMatchesScope = matchesLiveConversation(liveStream, selectedItem, topicId);
+    const liveMatchesScope = Boolean(
+        liveStream
+        && typeof liveStream === 'object'
+        && liveStream.active !== false
+        && (!liveStream.topicId || liveStream.topicId === topicId)
+        && (
+            (itemType === 'agent' && (!liveStream.itemId || liveStream.itemId === itemId))
+            || (itemType === 'group' && (!liveStream.itemId || liveStream.itemId === itemId))
+        )
+    );
 
     const workingHistory = liveMatchesScope
         ? [
@@ -245,52 +373,109 @@ export function computeContextPressureSnapshot({
         : 0;
 
     const effective = effectiveContextHistory(workingHistory);
-    const hasPendingDraft = Boolean(draft?.text?.trim?.() || draft?.attachments?.length);
-    // The draft takes a slot in the outbound window. Its tokens are estimated
-    // separately below, so only reserve its position here.
-    const pendingSlot = { role: 'user', content: '' };
-    const retained = windowSize > 0
-        ? selectAgentContextHistory(hasPendingDraft ? [...effective, pendingSlot] : effective, config)
-        : effective;
-    const effectiveCount = retained.length - Number(retained.includes(pendingSlot));
-    // A windowed request never uses a whole-topic provider usage anchor,
-    // including when the current history happens to fit in the window.
-    const measured = measureContextTokens(windowSize > 0
-        ? retained.map(({ contextUsage, ...entry }) => entry)
-        : retained, systemPrompt, settings);
+    let measured;
+    let effectiveCount = 0;
+    let effectiveForAnchor = null;
+    if (windowSize > 0) {
+        const hasPendingDraft = Boolean(draft?.text?.trim?.() || draft?.attachments?.length);
+        const pendingSlot = { role: 'user', content: '' };
+        const retained = selectAgentContextHistory(hasPendingDraft ? [...effective, pendingSlot] : effective, config);
+        effectiveCount = retained.length - Number(retained.includes(pendingSlot));
+        measured = measureContextTokens(retained.map(({ contextUsage, ...entry }) => entry), systemPrompt, settings);
+    } else {
+        effectiveForAnchor = effective;
+        effectiveCount = effective.length;
+        measured = measureContextTokens(workingHistory, systemPrompt, settings);
+    }
 
+    const liveUsage = liveMatchesScope && liveStream.usage && typeof liveStream.usage === 'object'
+        && Number.isFinite(Number(liveStream.usage.inputTokens)) && Number(liveStream.usage.inputTokens) > 0
+        ? liveStream.usage
+        : null;
+    const liveText = liveMatchesScope && typeof liveStream.text === 'string' ? liveStream.text : '';
+    const liveCalls = liveMatchesScope && Array.isArray(liveStream.tool_calls) ? liveStream.tool_calls : [];
     const liveStreamTokens = liveMatchesScope
-        ? estimateTextTokens(typeof liveStream.text === 'string' ? liveStream.text : '')
-            + (Array.isArray(liveStream.tool_calls) && liveStream.tool_calls.length > 0
-                ? estimateTextTokens(JSON.stringify(liveStream.tool_calls))
+        ? estimateTextTokens(liveText)
+            + (liveCalls.length > 0 ? estimateTextTokens(JSON.stringify(liveCalls)) : 0)
+        : 0;
+    const liveTailDeltaTokens = liveUsage
+        ? estimateTextTokens(liveText.slice(Math.max(0, Number(liveStream.usageTextOffset) || 0)))
+            + (liveCalls.length > Math.max(0, Number(liveStream.usageToolCallCount) || 0)
+                ? estimateTextTokens(JSON.stringify(liveCalls.slice(Math.max(0, Number(liveStream.usageToolCallCount) || 0))))
                 : 0)
         : 0;
 
     const draftTokens = draft ? estimateDraftTokens(draft) : 0;
-    const completed = liveMatchesScope ? null : effective.at(-1);
+    const measuredBaseTokens = Math.max(0, Number(measured?.total) || 0);
+    const rawMeasuredFixed = Math.max(0, Number(measured?.fixed) || 0);
+    const hasUnexpandedSystemMacros = itemType === 'agent' && SERVER_MACRO_PLACEHOLDER_RE.test(systemPrompt);
+    const validBaseline = Number.isFinite(Number(fixedBaseline)) && Number(fixedBaseline) > 0
+        ? Math.round(Number(fixedBaseline))
+        : null;
+    const completed = liveMatchesScope ? null : effectiveForAnchor?.at(-1);
     const finishedTools = completed?.assistantSegments?.some?.(s => s?.tool_results?.length);
-    // An in-loop report includes receipts no longer present after sealing. Keep it for live display only.
     const current = !(finishedTools && settings?.enableVcpToolInjection === false) && itemType === 'agent' && !windowSize && report &&
-        (liveMatchesScope ? liveStream.messageId : effective.at(-1)?.id) === report.messageId ? report : null;
+        (liveMatchesScope ? liveStream.messageId : effectiveForAnchor?.at(-1)?.id) === report.messageId ? report : null;
+    const reportSystemTokens = extractReportSystemTokens(current);
     const increment = liveMatchesScope && current ? Math.max(0, liveStreamTokens - (current.offset || 0)) : 0;
-    const baseTokens = current ? current.total + increment : Math.max(0, Number(measured?.total) || 0);
-    const fixedTokens = current ? Math.min(baseTokens, current.estimated ? current.checkpoint?.tokenParts?.system || 0 : 0)
-        : Math.max(0, Number(measured?.fixed) || 0);
+    const canApplyBaseline = !current && !liveUsage && measured?.source !== 'provider_usage'
+        && validBaseline !== null && validBaseline > rawMeasuredFixed;
+    const baseTokens = current
+        ? current.total + increment
+        : liveUsage
+            ? Math.max(0, Math.round(Number(liveUsage.inputTokens)) + liveTailDeltaTokens)
+            : canApplyBaseline
+                ? validBaseline + Math.max(0, measuredBaseTokens - rawMeasuredFixed)
+                : measuredBaseTokens;
+    const providerDerivedFixed = measured?.source === 'provider_usage' && rawMeasuredFixed > 0
+        ? rawMeasuredFixed
+        : 0;
+    const fixedTokens = current
+        ? Math.min(baseTokens, reportSystemTokens || providerDerivedFixed || (validBaseline ?? 0))
+        : canApplyBaseline
+            ? Math.min(baseTokens, validBaseline)
+            : Math.min(baseTokens, rawMeasuredFixed);
+    const calibratedFixedTokens = reportSystemTokens > 0
+        ? Math.min(baseTokens, reportSystemTokens)
+        : (providerDerivedFixed > 0 ? Math.min(baseTokens, providerDerivedFixed) : null);
     const historyTokens = Math.max(0, baseTokens - fixedTokens);
     const totalTokens = baseTokens + draftTokens;
-    const source = current?.estimated ? 'checkpoint' : current || measured?.source === 'provider_usage' ? 'provider_usage' : 'estimate';
+    const source = current?.estimated ? 'checkpoint'
+        : (current || liveUsage || measured?.source === 'provider_usage')
+            ? 'provider_usage'
+            : (canApplyBaseline ? 'baseline_estimate' : 'estimate');
 
     const rawLimit = Number(config.contextTokenLimit);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : null;
 
-    const remindTokens = limit !== null ? Math.floor(limit * REMIND_RATIO) : null;
-    const autoCompactTokens = limit !== null ? Math.floor(limit * AUTO_COMPACT_RATIO) : null;
+    let remindTokens = null;
+    let autoCompactTokens = null;
+    let reincarnateTokens = null;
+    let hostedFc = false;
+    let hostedFcCapTokens = null;
+
+    if (limit !== null) {
+        const effectiveForFc = effectiveContextHistory(workingHistory);
+        hostedFc = hasHostedFcActivity(effectiveForFc);
+        const budget = resolveCompactionBudget({
+            ...(settings && typeof settings === 'object' ? settings : {}),
+            limit,
+            hasHostedFcActivity: hostedFc,
+        });
+        remindTokens = budget.remindTokens;
+        autoCompactTokens = budget.autoCompactTokens;
+        hostedFcCapTokens = budget.hostedFcCapTokens;
+        reincarnateTokens = limit >= FORCE_REINCARNATE_TOKENS ? FORCE_REINCARNATE_TOKENS : null;
+    }
+
+    const reincarnateReached = reincarnateTokens !== null && totalTokens >= reincarnateTokens;
     const level = resolvePressureLevel({
         hasConversation,
         totalTokens,
         limit,
         remindTokens,
         autoCompactTokens,
+        reincarnateTokens,
         compactionEnabled,
     });
     const windowRatio = limit !== null ? totalTokens / limit : null;
@@ -304,20 +489,21 @@ export function computeContextPressureSnapshot({
             ? formatPressurePercent(windowRatio)
             : (totalTokens > 0 ? formatTokenCount(totalTokens) : '0'));
 
-    // Manual compaction operates on stored history, not the preview window.
-    const compactableHistory = liveMatchesScope ? effectiveContextHistory(rawHistory) : effective;
-    const singleCheckpointOnly = compactableHistory.length === 1 && isContextCheckpoint(compactableHistory[0]);
+    const effectiveNonEmpty = effectiveCount > 0;
+    const singleCheckpointOnly = effectiveCount === 1
+        && effectiveContextHistory(rawHistory).length === 1
+        && isContextCheckpoint(effectiveContextHistory(rawHistory)[0]);
 
     let compactDisabledReason = '';
     if (itemType !== 'agent') {
         compactDisabledReason = '当前为群聊，手动压缩仅支持单聊话题';
     } else if (!compactionEnabled) {
-        compactDisabledReason = '请先在设置中开启上下文智能压缩';
+        compactDisabledReason = 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮';
     } else if (isCompacting) {
         compactDisabledReason = '正在压缩当前会话上下文…';
-    } else if (compactionBlockReason || liveMatchesScope) {
-        compactDisabledReason = compactionBlockReason || '请等待当前回复结束后再压缩';
-    } else if (!compactableHistory.length || singleCheckpointOnly) {
+    } else if (liveMatchesScope) {
+        compactDisabledReason = '请等待当前回复结束后再压缩';
+    } else if (!effectiveNonEmpty || singleCheckpointOnly) {
         compactDisabledReason = '暂无可压缩的有效历史消息';
     }
 
@@ -327,7 +513,9 @@ export function computeContextPressureSnapshot({
         itemType,
         topicId,
         level,
-        levelLabel: isCompacting ? '压缩中' : (LEVEL_META[level]?.label || '待命'),
+        levelLabel: isCompacting
+            ? '压缩中'
+            : (reincarnateReached ? '强制重生' : (LEVEL_META[level]?.label || '待命')),
         badgeText,
         totalTokens,
         baseTokens,
@@ -342,8 +530,16 @@ export function computeContextPressureSnapshot({
         fillRatio,
         remindTokens,
         autoCompactTokens,
+        reincarnateTokens,
+        reincarnateReached,
+        hostedFc,
+        hostedFcCapTokens,
         source,
+        baselineApplied: canApplyBaseline,
+        hasUnexpandedSystemMacros,
+        calibratedFixedTokens,
         compactionEnabled,
+        localAutoCompactionEnabled,
         isCompacting: Boolean(isCompacting),
         isStreaming: liveMatchesScope,
         checkpointCount,
@@ -351,6 +547,12 @@ export function computeContextPressureSnapshot({
         effectiveMessageCount: effectiveCount,
         canCompact: compactDisabledReason === '',
         compactDisabledReason,
+        promptCache: computePromptCacheStats(
+            liveMatchesScope && liveStream?.messageId
+                ? rawHistory.filter(msg => msg?.id !== liveStream.messageId)
+                : rawHistory,
+            liveUsage
+        ),
     };
 }
 
@@ -359,7 +561,8 @@ function buildButtonSummary(snapshot) {
         return '上下文压力：未选择对话（点击查看详情）';
     }
     const sourceText = snapshot.source === 'checkpoint' ? '存档后估算'
-        : snapshot.source === 'provider_usage' ? '上游实报' : '本地估算';
+        : snapshot.source === 'provider_usage' ? '上游实报'
+            : snapshot.source === 'baseline_estimate' ? '基线估算' : '本地估算';
     const prev = snapshot.previousToolUsage;
     const hopInfo = prev ? ' · 上轮输入 首跳 ' + prev.inputTokens + ' / 末跳 ' + prev.lastInputTokens + ' / 峰值 ' + prev.peakInputTokens + '；当前为下轮估算' : '';
     const compactState = snapshot.isCompacting
@@ -406,13 +609,16 @@ function createPopoverDom(doc) {
     const autoTick = doc.createElement('span');
     autoTick.className = 'vcp-pressure-bar-tick is-auto';
     autoTick.hidden = true;
-    barTrack.append(barFill, remindTick, autoTick);
+    const reincarnateTick = doc.createElement('span');
+    reincarnateTick.className = 'vcp-pressure-bar-tick is-reincarnate';
+    reincarnateTick.hidden = true;
+    barTrack.append(barFill, remindTick, autoTick, reincarnateTick);
 
     const grid = doc.createElement('div');
     grid.className = 'vcp-pressure-metrics-grid';
-    const makeCell = (labelText) => {
+    const makeCell = (labelText, { wide = false } = {}) => {
         const cell = doc.createElement('div');
-        cell.className = 'vcp-pressure-metric-cell';
+        cell.className = wide ? 'vcp-pressure-metric-cell is-wide' : 'vcp-pressure-metric-cell';
         const label = doc.createElement('span');
         label.className = 'vcp-pressure-metric-label';
         label.textContent = labelText;
@@ -426,6 +632,7 @@ function createPopoverDom(doc) {
     const fixedVal = makeCell('固定底噪');
     const historyVal = makeCell('有效历史');
     const thresholdVal = makeCell('自动压缩线');
+    const cacheVal = makeCell('前缀缓存', { wide: true });
 
     const extraNote = doc.createElement('div');
     extraNote.className = 'vcp-pressure-extra-note';
@@ -458,10 +665,12 @@ function createPopoverDom(doc) {
         barFill,
         remindTick,
         autoTick,
+        reincarnateTick,
         sourceVal,
         fixedVal,
         historyVal,
         thresholdVal,
+        cacheVal,
         extraNote,
         compactBtn,
         refreshBtn,
@@ -473,6 +682,7 @@ function createPopoverDom(doc) {
  */
 export function mountComposerContextPressure({
     button,
+    cacheButton = null,
     composerCard = null,
     input = null,
     getSelectedItem,
@@ -481,7 +691,6 @@ export function mountComposerContextPressure({
     getSettings,
     getAttachments = () => [],
     isCompactionBusy = () => false,
-    getCompactionBlockReason = () => '',
     onCompact = null,
     watchConversationCurrent = null,
     followConversationSelection = null,
@@ -509,6 +718,8 @@ export function mountComposerContextPressure({
 
     const ringProgressEl = button.querySelector?.('.vcp-pressure-ring-progress') || null;
     const badgeEl = button.querySelector?.('.vcp-pressure-badge') || null;
+    const cacheBadgeEl = cacheButton?.querySelector?.('.vcp-cache-badge') || null;
+    const cacheMeterFillEl = cacheButton?.querySelector?.('.vcp-cache-meter-fill') || null;
 
     if (ringProgressEl) {
         ringProgressEl.setAttribute('stroke-dasharray', PRESSURE_RING_CIRCUMFERENCE.toFixed(2));
@@ -523,6 +734,8 @@ export function mountComposerContextPressure({
     let popoverOpen = false;
     const liveStreams = new Map();
     const reports = createPressureReports(win);
+    const baselines = createFixedBaselineStore(win);
+    let liveStreamState = null;
     let forcedCompacting = false;
     let manualCompactRunning = false;
     let draftTimer = null;
@@ -542,10 +755,24 @@ export function mountComposerContextPressure({
         popover.pill.textContent = snapshot.levelLabel;
         renderInputSources(popover.sources, popover.segments, snapshot.report, formatTokenCount);
         const cp = snapshot.report?.checkpoint;
-        const local = snapshot.compactionEnabled && snapshot.autoCompactTokens;
+        const localAuto = snapshot.localAutoCompactionEnabled && snapshot.autoCompactTokens;
+        const autoBeforeReincarnate = Boolean(
+            localAuto && (snapshot.reincarnateTokens === null || snapshot.autoCompactTokens < snapshot.reincarnateTokens)
+        );
         const remaining = line => formatTokenCount(Math.max(0, line - snapshot.totalTokens));
+        const budgetLead = autoBeforeReincarnate
+            ? `距本地自动压缩 ${remaining(localAuto)}`
+            : (!snapshot.compactionEnabled
+                ? (snapshot.reincarnateTokens !== null ? `压缩已关闭 · 距重生 ${remaining(snapshot.reincarnateTokens)}` : '')
+                : (!snapshot.localAutoCompactionEnabled
+                    ? (cp?.triggerTokens
+                        ? ''
+                        : (snapshot.reincarnateTokens !== null
+                            ? `后端自动压缩 · 距重生 ${remaining(snapshot.reincarnateTokens)}`
+                            : '后端自动压缩已接管'))
+                    : (snapshot.reincarnateTokens !== null ? `距强制重生 ${remaining(snapshot.reincarnateTokens)}` : '')));
         popover.budget.textContent = [
-            local && `距本地自动压缩 ${remaining(local)}`,
+            budgetLead,
             cp && `存档已生效 ${formatTokenCount(cp.tokensBefore)} → ${formatTokenCount(cp.tokensAfter)}`,
             cp?.triggerTokens && `服务端触发线 ${formatTokenCount(cp.triggerTokens)}（余 ${remaining(cp.triggerTokens)}）`,
             cp?.waitTokens && `等待线 ${formatTokenCount(cp.waitTokens)}`,
@@ -557,10 +784,13 @@ export function mountComposerContextPressure({
             popover.barFill.style.width = '0%';
             popover.remindTick.hidden = true;
             popover.autoTick.hidden = true;
+            popover.reincarnateTick.hidden = true;
             popover.sourceVal.textContent = '--';
             popover.fixedVal.textContent = '--';
             popover.historyVal.textContent = '--';
             popover.thresholdVal.textContent = '--';
+            popover.cacheVal.textContent = '--';
+            popover.cacheVal.dataset.cacheLevel = 'none';
             popover.extraNote.hidden = true;
             popover.compactBtn.disabled = true;
             popover.compactBtn.title = snapshot.compactDisabledReason;
@@ -584,33 +814,61 @@ export function mountComposerContextPressure({
                 popover.remindTick.hidden = true;
             }
 
-            const autoPct = snapshot.autoCompactTokens !== null
-                ? Math.max(0, Math.min(100, (snapshot.autoCompactTokens / snapshot.limit) * 100))
+            const serverTriggerTokens = Number.isFinite(cp?.triggerTokens) && cp.triggerTokens > 0
+                ? cp.triggerTokens
+                : null;
+            const autoTickTokens = serverTriggerTokens !== null
+                ? serverTriggerTokens
+                : (snapshot.localAutoCompactionEnabled
+                    && snapshot.autoCompactTokens !== null
+                    && (snapshot.reincarnateTokens === null || snapshot.autoCompactTokens < snapshot.reincarnateTokens)
+                    ? snapshot.autoCompactTokens
+                    : null);
+            const autoPct = autoTickTokens !== null
+                ? Math.max(0, Math.min(100, (autoTickTokens / snapshot.limit) * 100))
                 : null;
             if (autoPct !== null && autoPct > 0 && autoPct <= 100) {
                 popover.autoTick.hidden = false;
                 popover.autoTick.style.left = `${autoPct.toFixed(1)}%`;
-                popover.autoTick.title = `自动压缩线 ${formatTokenCount(snapshot.autoCompactTokens)}`;
+                popover.autoTick.title = serverTriggerTokens !== null
+                    ? `服务端触发线 ${formatTokenCount(serverTriggerTokens)}`
+                    : `自动压缩线 ${formatTokenCount(autoTickTokens)}`;
             } else {
                 popover.autoTick.hidden = true;
             }
 
+            const reincarnatePct = snapshot.reincarnateTokens !== null
+                ? Math.max(0, Math.min(100, (snapshot.reincarnateTokens / snapshot.limit) * 100))
+                : null;
+            if (reincarnatePct !== null && reincarnatePct > 0 && reincarnatePct <= 100) {
+                popover.reincarnateTick.hidden = false;
+                popover.reincarnateTick.style.left = `${reincarnatePct.toFixed(1)}%`;
+                popover.reincarnateTick.title = `强制重生线 ${formatTokenCount(snapshot.reincarnateTokens)}`;
+            } else {
+                popover.reincarnateTick.hidden = true;
+            }
         } else {
             popover.tokensEl.textContent = `${formatTokenCount(snapshot.totalTokens)} tokens`;
             popover.percentEl.textContent = snapshot.itemType === 'group' ? '群聊' : '无上限';
             popover.barFill.style.width = `${(snapshot.fillRatio * 100).toFixed(1)}%`;
             popover.remindTick.hidden = true;
             popover.autoTick.hidden = true;
+            popover.reincarnateTick.hidden = true;
         }
 
         popover.sourceVal.textContent = snapshot.source === 'checkpoint' ? '存档后估算'
-            : snapshot.source === 'provider_usage' ? '上游实报锚定' : '本地算法估算';
+            : snapshot.source === 'provider_usage' ? '上游实报锚定'
+                : snapshot.source === 'baseline_estimate' ? '历史基线估算' : '本地算法估算';
         if (snapshot.previousToolUsage) {
             const u = snapshot.previousToolUsage;
             popover.sourceVal.textContent += ' · 上轮输入 首跳 ' + formatTokenCount(u.inputTokens)
                 + ' / 末跳 ' + formatTokenCount(u.lastInputTokens) + ' / 峰值 ' + formatTokenCount(u.peakInputTokens);
         }
-        popover.fixedVal.textContent = `${formatTokenCount(snapshot.fixedTokens)} tokens`;
+        popover.fixedVal.textContent = snapshot.baselineApplied
+            ? `≈${formatTokenCount(snapshot.fixedTokens)} tokens（记忆基线）`
+            : (snapshot.source === 'estimate' && snapshot.hasUnexpandedSystemMacros
+                ? `${formatTokenCount(snapshot.fixedTokens)}+（含未展开宏）`
+                : `${formatTokenCount(snapshot.fixedTokens)} tokens`);
         const cpHint = snapshot.checkpointCount > 0 ? ` · ${snapshot.checkpointCount} 压缩点` : '';
         popover.historyVal.textContent = `${formatTokenCount(snapshot.historyTokens)} (${snapshot.effectiveMessageCount}条${cpHint})`;
 
@@ -619,16 +877,55 @@ export function mountComposerContextPressure({
             popover.historyVal.textContent = `${snapshot.effectiveMessageCount} 条`;
         }
         if (!snapshot.compactionEnabled) {
-            popover.thresholdVal.textContent = '已关闭';
+            popover.thresholdVal.textContent = snapshot.reincarnateTokens !== null
+                ? `已关闭 · 重生 ${formatTokenCount(snapshot.reincarnateTokens)}`
+                : '已关闭绕过';
+        } else if (!snapshot.localAutoCompactionEnabled) {
+            const backendHead = cp?.triggerTokens ? `后端 ${formatTokenCount(cp.triggerTokens)}` : '后端接管';
+            popover.thresholdVal.textContent = snapshot.reincarnateTokens !== null
+                ? `${backendHead} · 重生 ${formatTokenCount(snapshot.reincarnateTokens)}`
+                : backendHead;
         } else if (snapshot.autoCompactTokens !== null) {
-            popover.thresholdVal.textContent = formatTokenCount(snapshot.autoCompactTokens);
+            const fcTag = snapshot.hostedFcCapTokens !== null ? ' (FC)' : '';
+            if (snapshot.reincarnateTokens !== null && snapshot.autoCompactTokens >= snapshot.reincarnateTokens) {
+                popover.thresholdVal.textContent = `重生 ${formatTokenCount(snapshot.reincarnateTokens)} · 纯文本 ${formatTokenCount(snapshot.autoCompactTokens)}`;
+            } else {
+                const reincarnateTag = snapshot.reincarnateTokens !== null
+                    ? ` · 重生 ${formatTokenCount(snapshot.reincarnateTokens)}`
+                    : '';
+                popover.thresholdVal.textContent = `${formatTokenCount(snapshot.autoCompactTokens)}${fcTag}${reincarnateTag}`;
+            }
         } else {
             popover.thresholdVal.textContent = '未设置上限';
         }
 
+        const pc = snapshot.promptCache;
+        if (pc?.available) {
+            const parts = pc.reportedTurns >= 2
+                ? [
+                    `均值 ${formatCacheHitPercent(pc.sessionHitRatio, { precise: true })}`,
+                    `上轮 ${formatCacheHitPercent(pc.lastHitRatio, { precise: true })} (${formatTokenCount(pc.lastCachedTokens)} / ${formatTokenCount(pc.lastInputTokens)})`,
+                ]
+                : [`${formatCacheHitPercent(pc.lastHitRatio, { precise: true })} (${formatTokenCount(pc.lastCachedTokens)} / ${formatTokenCount(pc.lastInputTokens)})`];
+            if (pc.lastCacheCreationTokens > 0) {
+                parts.push(`写 ${formatTokenCount(pc.lastCacheCreationTokens)}`);
+            }
+            popover.cacheVal.textContent = parts.join(' · ');
+            popover.cacheVal.dataset.cacheLevel = pc.sessionLevel;
+        } else {
+            popover.cacheVal.textContent = '上游未上报';
+            popover.cacheVal.dataset.cacheLevel = 'none';
+        }
+
         const notes = [];
+        if (snapshot.reincarnateReached) {
+            notes.push(`已达 ${formatTokenCount(snapshot.reincarnateTokens)} 强制重生线，建议立即换新对话接力`);
+        }
         if (snapshot.isStreaming) {
             notes.push(snapshot.liveStreamTokens ? `流式生成中（本轮约 +${formatTokenCount(snapshot.liveStreamTokens)}）` : '流式生成中');
+        }
+        if (!snapshot.baselineApplied && snapshot.source === 'estimate' && snapshot.hasUnexpandedSystemMacros) {
+            notes.push('角色卡含服务端占位符，首轮回复后自动校准底噪');
         }
         if (snapshot.draftTokens > 0) {
             notes.push(`含输入框草稿/附件 +${formatTokenCount(snapshot.draftTokens)}`);
@@ -647,41 +944,42 @@ export function mountComposerContextPressure({
         popover.compactBtn.textContent = busy ? '压缩中…' : '立即压缩';
         popover.compactBtn.disabled = busy || !snapshot.canCompact || typeof onCompact !== 'function';
         popover.compactBtn.title = snapshot.canCompact
-            ? '立即压缩当前会话上下文'
+            ? '立即触发当前会话的 T2 归并蒸馏压缩'
             : snapshot.compactDisabledReason;
     };
 
     const render = () => {
         if (disposed) return null;
-        const settings = getSettings?.() || {};
-        button.hidden = settings.showComposerContextPressure === false;
-        if (button.hidden) {
-            setPopoverOpen(false);
-            clearTimeout(draftTimer);
-            clearTimeout(streamTimer);
-            draftTimer = null;
-            streamTimer = null;
-            currentSnapshot = null;
-            return null;
-        }
         const busy = forcedCompacting || manualCompactRunning || Boolean(isCompactionBusy?.());
         const selectedItem = getSelectedItem?.() || null;
         const topicId = getTopicId?.() ?? null;
-        let liveStream = null;
-        for (const stream of liveStreams.values()) {
-            if (matchesLiveConversation(stream, selectedItem, topicId)) liveStream = stream;
-        }
+        const selectedConfig = selectedItem?.config && typeof selectedItem.config === 'object'
+            ? selectedItem.config
+            : (selectedItem || {});
+        const agentSystemPrompt = selectedItem?.type === 'agent' ? String(selectedConfig.systemPrompt || '') : '';
+        const agentModel = selectedItem?.type === 'agent' ? String(selectedConfig.model || '') : '';
+        const fixedBaseline = selectedItem?.type === 'agent'
+            ? baselines.get(selectedItem.id, { systemPrompt: agentSystemPrompt, model: agentModel })
+            : null;
         const snapshot = computeContextPressureSnapshot({
             selectedItem,
             topicId,
             history: getHistory?.() || [],
             report: selectedItem?.type === 'agent' && topicId ? reports.get(selectedItem.id, topicId) : null,
-            settings,
-            liveStream,
+            fixedBaseline,
+            settings: getSettings?.() || {},
+            liveStream: liveStreamState,
             draft: readDraft(),
             isCompacting: busy,
-            compactionBlockReason: getCompactionBlockReason?.(),
         });
+        if (selectedItem?.type === 'agent' && snapshot.calibratedFixedTokens > 0) {
+            baselines.record(selectedItem.id, snapshot.calibratedFixedTokens, {
+                systemPrompt: agentSystemPrompt,
+                model: agentModel,
+                rawFixedEstimate: estimateTextTokens(agentSystemPrompt),
+                limit: snapshot.limit,
+            });
+        }
         currentSnapshot = snapshot;
 
         button.dataset.pressureLevel = snapshot.level;
@@ -706,6 +1004,44 @@ export function mountComposerContextPressure({
         button.title = summary;
         button.setAttribute('aria-label', summary);
 
+        if (cacheButton) {
+            const pc = snapshot.promptCache;
+            const cacheLevel = snapshot.hasConversation && pc?.available ? pc.sessionLevel : 'none';
+            cacheButton.dataset.cacheLevel = cacheLevel;
+            const pctText = snapshot.hasConversation && pc?.available
+                ? formatCacheHitPercent(pc.sessionHitRatio)
+                : '--';
+            if (cacheBadgeEl) {
+                cacheBadgeEl.textContent = pctText;
+            }
+            if (cacheMeterFillEl) {
+                const pctWidth = snapshot.hasConversation && pc?.available
+                    ? `${Math.max(0, Math.min(100, pc.sessionHitRatio * 100)).toFixed(1)}%`
+                    : '0%';
+                cacheMeterFillEl.style.width = pctWidth;
+            }
+            let cacheSummary = '前缀缓存：未选择对话（点击查看详情）';
+            if (snapshot.hasConversation) {
+                if (pc?.available) {
+                    const detailParts = [];
+                    if (pc.reportedTurns >= 2) {
+                        detailParts.push(`均值 ${formatCacheHitPercent(pc.sessionHitRatio, { precise: true })}（${pc.reportedTurns} 轮累计 ${formatTokenCount(pc.sessionCachedTokens)} / ${formatTokenCount(pc.sessionInputTokens)}）`);
+                        detailParts.push(`上轮 ${formatCacheHitPercent(pc.lastHitRatio, { precise: true })}（${formatTokenCount(pc.lastCachedTokens)} / ${formatTokenCount(pc.lastInputTokens)}）`);
+                    } else {
+                        detailParts.push(`命中 ${formatCacheHitPercent(pc.lastHitRatio, { precise: true })}（${formatTokenCount(pc.lastCachedTokens)} / ${formatTokenCount(pc.lastInputTokens)}）`);
+                    }
+                    if (pc.lastCacheCreationTokens > 0) {
+                        detailParts.push(`写入 ${formatTokenCount(pc.lastCacheCreationTokens)}`);
+                    }
+                    cacheSummary = `前缀缓存${detailParts.join(' · ')} · 点击查看详情`;
+                } else {
+                    cacheSummary = '前缀缓存：上游未上报（点击查看详情）';
+                }
+            }
+            cacheButton.title = cacheSummary;
+            cacheButton.setAttribute('aria-label', cacheSummary);
+        }
+
         if (popoverOpen) {
             renderPopover(snapshot);
         }
@@ -728,11 +1064,13 @@ export function mountComposerContextPressure({
     const setPopoverOpen = (nextOpen) => {
         if (!popover) return;
         const open = Boolean(nextOpen);
-        if (popoverOpen === open || (open && button.hidden)) return;
+        if (popoverOpen === open) return;
         popoverOpen = open;
         popover.root.hidden = !open;
         button.setAttribute('aria-expanded', String(open));
         button.classList.toggle('is-popover-open', open);
+        cacheButton?.setAttribute('aria-expanded', String(open));
+        cacheButton?.classList.toggle('is-popover-open', open);
         if (open) {
             render();
             positionPopover();
@@ -748,7 +1086,7 @@ export function mountComposerContextPressure({
     const onDocumentPointerDown = (event) => {
         if (!popoverOpen || !popover) return;
         const target = event?.target;
-        if (button.contains(target) || popover.root.contains(target)) return;
+        if (button.contains(target) || cacheButton?.contains?.(target) || popover.root.contains(target)) return;
         setPopoverOpen(false);
     };
 
@@ -775,7 +1113,7 @@ export function mountComposerContextPressure({
         manualCompactRunning = true;
         render();
         try {
-            await onCompact();
+            await onCompact({ trigger: 'manual', tier: 'T2' });
         } catch (error) {
             const detail = error?.message || '未知错误';
             notify?.(detail.startsWith('上下文压缩失败') ? detail : `上下文压缩失败：${detail}`, 'error');
@@ -791,7 +1129,7 @@ export function mountComposerContextPressure({
     };
 
     const scheduleDraftRefresh = () => {
-        if (disposed || button.hidden) return;
+        if (disposed) return;
         if (draftTimer !== null) clearTimeout(draftTimer);
         draftTimer = setTimeout(() => {
             draftTimer = null;
@@ -800,26 +1138,48 @@ export function mountComposerContextPressure({
     };
 
     const setLiveStream = (payload) => {
-        if (disposed || !payload?.messageId) return;
-        if (payload.active === false) {
-            clearLiveStream(payload.messageId);
+        if (disposed) return;
+        if (!payload || payload.active === false) {
+            clearLiveStream(payload?.messageId);
             return;
         }
+        const prevUsage = liveStreamState?.usage || null;
+        const nextUsage = payload.usage && typeof payload.usage === 'object' ? payload.usage : prevUsage;
+        const usageChanged = Boolean(
+            nextUsage
+            && (
+                nextUsage.inputTokens !== prevUsage?.inputTokens
+                || nextUsage.cachedInputTokens !== prevUsage?.cachedInputTokens
+                || nextUsage.cacheCreationTokens !== prevUsage?.cacheCreationTokens
+            )
+        );
         const context = payload.context;
-        const stream = {
-            messageId: payload.messageId,
-            itemId: payload.itemId ?? context?.groupId ?? context?.agentId ?? null,
-            itemType: payload.itemType ?? (context?.groupId || context?.isGroupMessage ? 'group' : context?.agentId ? 'agent' : null),
+        const itemType = payload.itemType ?? (context?.groupId || context?.isGroupMessage ? 'group' : context?.agentId ? 'agent' : null);
+        liveStreamState = {
+            messageId: payload.messageId || null,
+            itemId: payload.itemId ?? context?.agentId ?? context?.groupId ?? null,
+            itemType,
             topicId: payload.topicId ?? context?.topicId ?? null,
             text: typeof payload.text === 'string' ? payload.text : '',
             tool_calls: Array.isArray(payload.tool_calls) ? payload.tool_calls : [],
+            usage: nextUsage,
+            usageTextOffset: payload.usage ? (Number(payload.usageTextOffset) || 0) : (liveStreamState?.usageTextOffset || 0),
+            usageToolCallCount: payload.usage ? (Number(payload.usageToolCallCount) || 0) : (liveStreamState?.usageToolCallCount || 0),
+            active: true,
         };
-        if (!stream.itemId || !stream.topicId) return;
-        liveStreams.delete(stream.messageId);
-        liveStreams.set(stream.messageId, stream);
-        if (button.hidden || !matchesLiveConversation(stream, getSelectedItem?.(), getTopicId?.())) return;
+        if (liveStreamState.messageId && liveStreamState.itemId && liveStreamState.topicId) {
+            liveStreams.delete(liveStreamState.messageId);
+            liveStreams.set(liveStreamState.messageId, {
+                messageId: liveStreamState.messageId,
+                itemId: liveStreamState.itemId,
+                itemType: liveStreamState.itemType,
+                topicId: liveStreamState.topicId,
+                text: liveStreamState.text,
+                tool_calls: liveStreamState.tool_calls,
+            });
+        }
         const now = Date.now();
-        const wait = streamThrottleMs - (now - lastStreamRenderAt);
+        const wait = (payload.immediate === true || usageChanged) ? 0 : (streamThrottleMs - (now - lastStreamRenderAt));
         if (wait <= 0) {
             if (streamTimer !== null) {
                 clearTimeout(streamTimer);
@@ -838,12 +1198,14 @@ export function mountComposerContextPressure({
 
     const clearLiveStream = (messageId = null) => {
         if (messageId) {
-            const stream = liveStreams.get(messageId);
             liveStreams.delete(messageId);
-            if (!matchesLiveConversation(stream, getSelectedItem?.(), getTopicId?.())) return;
+            if (liveStreamState?.messageId && liveStreamState.messageId !== messageId) {
+                return;
+            }
         } else {
             liveStreams.clear();
         }
+        liveStreamState = null;
         if (streamTimer !== null) {
             clearTimeout(streamTimer);
             streamTimer = null;
@@ -867,6 +1229,9 @@ export function mountComposerContextPressure({
     button.setAttribute('aria-haspopup', 'dialog');
     button.setAttribute('aria-expanded', 'false');
     button.addEventListener('click', onButtonClick);
+    cacheButton?.setAttribute('aria-haspopup', 'dialog');
+    cacheButton?.setAttribute('aria-expanded', 'false');
+    cacheButton?.addEventListener('click', onButtonClick);
     popover?.compactBtn?.addEventListener('click', onCompactClick);
     popover?.refreshBtn?.addEventListener('click', onRefreshClick);
     input?.addEventListener?.('input', scheduleDraftRefresh);
@@ -886,6 +1251,7 @@ export function mountComposerContextPressure({
     }
     if (typeof followConversationSelection === 'function') {
         const off = followConversationSelection(() => {
+            liveStreamState = null;
             if (!disposed) render();
         });
         if (typeof off === 'function') disposers.push(off);
@@ -940,6 +1306,7 @@ export function mountComposerContextPressure({
                 streamTimer = null;
             }
             button.removeEventListener('click', onButtonClick);
+            cacheButton?.removeEventListener('click', onButtonClick);
             popover?.compactBtn?.removeEventListener('click', onCompactClick);
             popover?.refreshBtn?.removeEventListener('click', onRefreshClick);
             input?.removeEventListener?.('input', scheduleDraftRefresh);

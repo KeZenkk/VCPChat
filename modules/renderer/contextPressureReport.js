@@ -75,6 +75,84 @@ export function createPressureReports(win) {
     return { get, accept };
 }
 
+export function extractReportSystemTokens(report) {
+    if (!report || typeof report !== 'object') return 0;
+    const cpSystem = report.checkpoint?.tokenParts?.system;
+    if (valid(cpSystem) && cpSystem > 0) return cpSystem;
+    const items = report.audit?.items;
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    let sum = 0;
+    for (const item of items) {
+        if (item?.kind === 'system' && valid(item.tokensEstimate)) sum += item.tokensEstimate;
+    }
+    return sum > 0 ? sum : 0;
+}
+
+function promptSignature(text) {
+    const raw = String(text ?? '');
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+        hash ^= raw.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${raw.length}:${(hash >>> 0).toString(16)}`;
+}
+
+/**
+ * 按 Agent 记忆上游实测的固定底噪基线（用于尚未收到首轮 usage 的新话题校准）。
+ * 绑定 systemPrompt 指纹与模型名，角色卡或模型变更后自动失效，绝不拿过期基线误导。
+ */
+export function createFixedBaselineStore(win) {
+    const cache = new Map();
+    const keyFor = agent => `vcp.pressure.baseline:${JSON.stringify([agent])}`;
+    function readRaw(agent) {
+        const key = keyFor(agent);
+        if (!cache.has(key)) {
+            let value = null;
+            try { value = JSON.parse(win?.localStorage?.getItem(key)); } catch { /* optional storage */ }
+            cache.set(key, value && valid(value.fixedTokens) && value.fixedTokens > 0
+                && typeof value.promptSig === 'string'
+                ? {
+                    fixedTokens: value.fixedTokens,
+                    promptSig: value.promptSig,
+                    model: typeof value.model === 'string' ? value.model : '',
+                    updatedAt: valid(value.updatedAt) ? value.updatedAt : 0,
+                }
+                : null);
+        }
+        return cache.get(key);
+    }
+    function get(agent, { systemPrompt = '', model = '' } = {}) {
+        if (!agent) return null;
+        const entry = readRaw(agent);
+        if (!entry) return null;
+        if (entry.promptSig !== promptSignature(systemPrompt)) return null;
+        if (model && entry.model && entry.model !== model) return null;
+        return entry.fixedTokens;
+    }
+    function record(agent, fixedTokens, { systemPrompt = '', model = '', rawFixedEstimate = 0, limit = null } = {}) {
+        if (!agent) return null;
+        const measured = Math.round(Number(fixedTokens));
+        if (!valid(measured) || measured <= 0) return null;
+        if (Number.isFinite(rawFixedEstimate) && measured < rawFixedEstimate) return null;
+        if (Number.isFinite(limit) && limit > 0 && measured > Math.floor(limit * 0.75)) return null;
+        const sig = promptSignature(systemPrompt);
+        const normModel = typeof model === 'string' ? model : '';
+        const prev = readRaw(agent);
+        const sameScope = prev && prev.promptSig === sig && (!normModel || !prev.model || prev.model === normModel);
+        const blended = sameScope ? Math.round(prev.fixedTokens * 0.35 + measured * 0.65) : measured;
+        if (sameScope && Math.abs(blended - prev.fixedTokens) < Math.max(16, Math.round(prev.fixedTokens * 0.01))) {
+            return prev.fixedTokens;
+        }
+        const next = { fixedTokens: blended, promptSig: sig, model: normModel, updatedAt: Date.now() };
+        const key = keyFor(agent);
+        cache.set(key, next);
+        try { win?.localStorage?.setItem(key, JSON.stringify(next)); } catch { /* memory only */ }
+        return blended;
+    }
+    return { get, record };
+}
+
 export function renderInputSources(root, bar, report, format) {
     if (root.report === report) return;
     root.report = report;

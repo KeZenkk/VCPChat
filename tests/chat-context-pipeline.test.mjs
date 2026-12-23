@@ -207,6 +207,40 @@ test('request-local media reuse preserves every outbound part and excludes live 
     assert.equal(retried.find(m => m.role === 'user').content.filter(p => p.image_url).length, 2);
 });
 
+test('cross-agent plugin replies project to user role outbound without mutating history or self-posts', async () => {
+    const f = fixture();
+    const history = [
+        {
+            id: 'partner-1', role: 'assistant', name: 'Nova', agentId: 'Nova', timestamp: 100,
+            content: '[Nova的发言]:\nfirst ping',
+            _metadata: { createdBy: 'plugin', isPluginReply: true, speaker_agent_id: 'Nova', speaker_name: 'Nova' },
+        },
+        { id: 'self-1', role: 'assistant', name: 'Kerr', agentId: 'a', timestamp: 200, content: 'my reply' },
+        {
+            id: 'self-plugin', role: 'assistant', name: 'Kerr', agentId: 'a', timestamp: 250,
+            content: '[Kerr的发言]:\nself note',
+            _metadata: { createdBy: 'plugin', isPluginReply: true, speaker_agent_id: 'a', speaker_name: 'Kerr' },
+        },
+        {
+            id: 'partner-2', role: 'assistant', name: 'Nova', agentId: 'Nova', timestamp: 300,
+            content: '[Nova的发言]:\nsecond ping',
+            _metadata: { createdBy: 'plugin', isPluginReply: true, speaker_agent_id: 'Nova', speaker_name: 'Nova' },
+        },
+    ];
+    const before = structuredClone(history);
+    const result = await assembleRequestMessages({
+        ...f, tavernEngine: engine, context, history,
+        temporaryPrompt: '[系统提示:] 话题中有新的伙伴留言',
+    });
+    const nonSystem = result.messagesForVCP.filter(m => m.role !== 'system' && !m.__tavernInjected);
+    assert.deepEqual(nonSystem.map(m => m.role), ['user', 'assistant', 'assistant', 'user', 'user']);
+    assert.equal(nonSystem[0].__vcpchatTimestampMeta.role, 'user');
+    assert.equal(nonSystem[3].__vcpchatTimestampMeta.role, 'user');
+    assert.equal(nonSystem[3].content[0].text, '[Nova的发言]:\nsecond ping');
+    assert.equal(nonSystem[4].content[0].text, '[系统提示:] 话题中有新的伙伴留言\n\nUSER');
+    assert.deepEqual(history, before);
+});
+
 test('workspace prompt snapshot freezes per topic across fileCount churn and invalidates on switch/settings/rebuild/compaction', async () => {
     let treeSeq = 0;
     let expandCalls = 0;
@@ -300,7 +334,7 @@ test('workspace prompt snapshot freezes per topic across fileCount churn and inv
         role: 'user',
         content: 'summary',
         timestamp: 50,
-        contextCompaction: { kind: 'vchat-context-checkpoint', version: 1, checkpoint: 'summary-v1' },
+        contextCompaction: { kind: 'vchat-context-checkpoint', version: 2, checkpoint: 'summary-v2', shadowedSpans: [[0, 2]] },
     };
     currentSnapshot.workspaces[1].fileCount = 830;
     const r6 = await run('topic-a', [checkpoint, { id: 'u3', role: 'user', content: 'after', timestamp: 51 }]);
@@ -322,6 +356,68 @@ test('workspace prompt snapshot freezes per topic across fileCount churn and inv
     const rBypass = await run('topic-a', [checkpoint], { freezeWorkspaceSnapshot: false });
     assert.equal(expandCalls, 8);
     assert.match(rBypass.messagesForVCP[0].content, /TREE#8:chat:835/);
+
+    // 9) 跨客户端重启持久化：全新 electronAPI 实例共享持久 storage，文件数抖动下重启首轮仍 100% 命中冻结快照
+    const persistedMem = new Map();
+    const mockStorage = {
+        getItem: k => (persistedMem.has(k) ? persistedMem.get(k) : null),
+        setItem: (k, v) => { persistedMem.set(k, String(v)); },
+        removeItem: k => { persistedMem.delete(k); },
+    };
+    let persistExpandCalls = 0;
+    const makeRestartableApi = () => ({
+        resolveConversationContext: async () => structuredClone(currentSnapshot),
+        expandWorkspacePlaceholders: async text => {
+            persistExpandCalls += 1;
+            const active = currentSnapshot.workspaces.find(w => w.id === currentSnapshot.activeWorkspaceId);
+            return {
+                success: true,
+                text: text.replaceAll('{{VCPChatWorkSpace}}', `PERSIST#${persistExpandCalls}:${active?.alias}:${active?.fileCount}`),
+            };
+        },
+    });
+    const apiBeforeRestart = makeRestartableApi();
+    const p1 = await assembleRequestMessages({
+        electronAPI: apiBeforeRestart,
+        tavernEngine: engine,
+        agentConfig,
+        history: [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }],
+        context: { agentId: 'm', topicId: 'topic-persist' },
+        workspaceSnapshotStorage: mockStorage,
+    });
+    assert.equal(persistExpandCalls, 1);
+    assert.match(p1.messagesForVCP[0].content, /PERSIST#1:/);
+
+    // 模拟重启客户端（换全新 electronAPI 对象，WeakMap 内存缓存归零）且磁盘 fileCount 发生变化
+    currentSnapshot.workspaces[0].fileCount += 37;
+    const apiAfterRestart = makeRestartableApi();
+    const p2 = await assembleRequestMessages({
+        electronAPI: apiAfterRestart,
+        tavernEngine: engine,
+        agentConfig,
+        history: [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }],
+        context: { agentId: 'm', topicId: 'topic-persist' },
+        workspaceSnapshotStorage: mockStorage,
+    });
+    assert.equal(persistExpandCalls, 1, '重启客户端后仍应命中持久化快照，不重算文件数击穿 system[0]');
+    assert.equal(p2.messagesForVCP[0].content, p1.messagesForVCP[0].content);
+
+    // 显式失效同步清理持久化存储，再次展开重新计算
+    assert.equal(invalidateWorkspacePromptSnapshot(apiAfterRestart, {
+        agentId: 'm',
+        topicId: 'topic-persist',
+        storage: mockStorage,
+    }), 1);
+    const p3 = await assembleRequestMessages({
+        electronAPI: apiAfterRestart,
+        tavernEngine: engine,
+        agentConfig,
+        history: [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }],
+        context: { agentId: 'm', topicId: 'topic-persist' },
+        workspaceSnapshotStorage: mockStorage,
+    });
+    assert.equal(persistExpandCalls, 2);
+    assert.match(p3.messagesForVCP[0].content, /PERSIST#2:/);
 });
 
 test('workspace prompt snapshot never caches transient failure/fallback and evicts LRU beyond 64 topics', async () => {

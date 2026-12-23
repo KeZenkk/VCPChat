@@ -19,8 +19,9 @@
     // 块命令允许两种模型常见输出：
     // 1) 起止标记各自独占一行；
     // 2) [[Flowlock::NextPrompt]]内容[[/Flowlock::NextPrompt]] 同行输出。
+    // ::compact 为可选开标签参数，闭合标签统一为 [[/Flowlock::NextPrompt]]。
     // 不使用 ^/$ 限制块标记，但仍由 createSafeScanText() 排除代码、工具结果和思维链中的伪指令。
-    const NEXT_PROMPT_START_REGEX = /\[\[Flowlock::NextPrompt\]\]/gi;
+    const NEXT_PROMPT_START_REGEX = /\[\[Flowlock::NextPrompt(?:::(compact))?\]\]/gi;
     const NEXT_PROMPT_END_REGEX = /\[\[\/Flowlock::NextPrompt\]\]/gi;
     const FAIL_START_REGEX = /\[\[Flowlock::Fail\]\]/gi;
     const FAIL_END_REGEX = /\[\[\/Flowlock::Fail\]\]/gi;
@@ -232,6 +233,64 @@
         };
     }
 
+    /**
+     * 收集全部顶层 NextPrompt / NextPrompt::compact 块。
+     * 未闭合块沿用既有语义：内容与范围延伸到文末。
+     * compact 标记只影响最后一块的 compact 语义，所有块仍作为命令保留供渲染。
+     */
+    function collectNextPromptCommands(text, safeText) {
+        const commands = [];
+        let cursor = 0;
+
+        while (cursor < safeText.length) {
+            NEXT_PROMPT_START_REGEX.lastIndex = cursor;
+            const startMatch = NEXT_PROMPT_START_REGEX.exec(safeText);
+            if (!startMatch) break;
+
+            const contentStart = startMatch.index + startMatch[0].length;
+            NEXT_PROMPT_END_REGEX.lastIndex = contentStart;
+            const endMatch = NEXT_PROMPT_END_REGEX.exec(safeText);
+            const contentEnd = endMatch ? endMatch.index : text.length;
+            const rangeEnd = endMatch ? endMatch.index + endMatch[0].length : text.length;
+
+            commands.push({
+                type: 'nextprompt',
+                value: text.slice(contentStart, contentEnd).trim(),
+                compact: Boolean(startMatch[1]),
+                closed: Boolean(endMatch),
+                start: startMatch.index,
+                end: rangeEnd
+            });
+
+            cursor = Math.max(rangeEnd, contentStart);
+        }
+
+        NEXT_PROMPT_START_REGEX.lastIndex = 0;
+        NEXT_PROMPT_END_REGEX.lastIndex = 0;
+        return commands;
+    }
+
+    /**
+     * 基于 createSafeScanText 的安全偏移，仅剥离顶层完整闭合的 NextPrompt 控制壳。
+     * 未闭合提及与代码块、行内反引号、工具结果、工具请求、桌面推送、思考链中的示例均保持原样。
+     */
+    function stripNextPromptBlocks(rawText) {
+        const text = typeof rawText === 'string' ? rawText : '';
+        if (!text) return text;
+
+        const safeText = createSafeScanText(text);
+        const blocks = collectNextPromptCommands(text, safeText).filter(block => block.closed);
+        if (blocks.length === 0) return text;
+
+        let result = '';
+        let cursor = 0;
+        for (const block of blocks) {
+            result += text.slice(cursor, block.start);
+            cursor = block.end;
+        }
+        return result + text.slice(cursor);
+    }
+
     function normalizeDelaySeconds(rawValue, limits = {}) {
         const minimum = Number.isFinite(limits.minDelaySeconds) ? limits.minDelaySeconds : 1;
         const maximum = Number.isFinite(limits.maxDelaySeconds) ? limits.maxDelaySeconds : 86400;
@@ -268,16 +327,10 @@
         }
         CONTROL_LINE_REGEX.lastIndex = 0;
 
-        const nextPrompt = collectBlockCommand(
-            text,
-            safeText,
-            NEXT_PROMPT_START_REGEX,
-            NEXT_PROMPT_END_REGEX,
-            'nextprompt'
-        );
-        if (nextPrompt) {
-            commands.push(nextPrompt);
-            ranges.push({ start: nextPrompt.start, end: nextPrompt.end });
+        const nextPromptCommands = collectNextPromptCommands(text, safeText);
+        for (const nextPromptCommand of nextPromptCommands) {
+            commands.push(nextPromptCommand);
+            ranges.push({ start: nextPromptCommand.start, end: nextPromptCommand.end });
         }
 
         const failBlock = collectBlockCommand(
@@ -306,6 +359,10 @@
                     ? 'stop'
                     : null;
 
+        const lastNextPrompt = commands
+            .filter(command => command.type === 'nextprompt')
+            .at(-1) ?? null;
+
         return {
             text,
             safeText,
@@ -318,9 +375,8 @@
             nextHeartbeatSeconds: commands
                 .filter(command => command.type === 'nextheartbeat')
                 .at(-1)?.delaySeconds ?? null,
-            nextPrompt: commands
-                .filter(command => command.type === 'nextprompt')
-                .at(-1)?.value ?? null,
+            nextPrompt: lastNextPrompt?.value ?? null,
+            compactRequested: !isUpstreamError && !terminalType && lastNextPrompt?.compact === true,
             failReason: commands
                 .filter(command => command.type === 'fail' && command.value)
                 .at(-1)?.value ?? null
@@ -348,8 +404,15 @@
                 return { state: 'fail', icon: '!', title: '心流任务中止', detail: command.value || '当前 Agent 报告任务无法继续' };
             case 'nextheartbeat':
                 return { state: 'heartbeat', icon: '↻', title: '安排下次心跳', detail: `${command.delaySeconds} 秒后再次唤醒` };
-            case 'nextprompt':
-                return { state: 'prompt', icon: '✦', title: '设置下轮目标', detail: command.value || '已设置下一轮提示词' };
+            case 'nextprompt': {
+                const isCompact = command.compact === true;
+                return {
+                    state: 'prompt',
+                    icon: '✦',
+                    title: isCompact ? '设置下轮目标 · 阶段压缩' : '设置下轮目标',
+                    detail: command.value || '已设置下一轮提示词'
+                };
+            }
             default:
                 return { state: 'unknown', icon: '◇', title: '心流状态', detail: '' };
         }
@@ -361,7 +424,9 @@
             ? `<span class="vcp-flowlock-detail">${escapeHtml(presentation.detail)}</span>`
             : '';
 
-        return `\n\n<div class="vcp-flowlock-bubble state-${presentation.state}" data-vcp-block-type="flowlock" data-vcp-preserve-children="true">` +
+        const compactAttribute = command?.compact === true ? ' data-flowlock-compact="true"' : '';
+
+        return `\n\n<div class="vcp-flowlock-bubble state-${presentation.state}"${compactAttribute} data-vcp-block-type="flowlock" data-vcp-preserve-children="true">` +
             `<span class="vcp-flowlock-icon" aria-hidden="true">${escapeHtml(presentation.icon)}</span>` +
             `<span class="vcp-flowlock-copy">` +
             `<span class="vcp-flowlock-title">${escapeHtml(presentation.title)}</span>` +
@@ -413,7 +478,8 @@
     global.flowlockProtocol = Object.freeze({
         parse,
         transformForRender,
-        createSafeScanText
+        createSafeScanText,
+        stripNextPromptBlocks
     });
 
     console.log('[Flowlock Protocol] Safe parser initialized.');

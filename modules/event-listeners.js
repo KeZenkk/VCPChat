@@ -5,7 +5,8 @@
 import { handleSaveGlobalSettings } from './global-settings-manager.js';
 import { syncDependentRows } from './ui-system/settings/dependent-rows.js';
 import { assembleRequestMessages } from './chat/chatContextPipeline.js';
-import { shouldCompactContext, assertContextWithinLimit } from './chat/contextCompactionService.js';
+import { formatTopicRef, isClientContextContinuityEnabled } from './chat/contextContinuityClient.js';
+import { isCompactionEnabled, shouldCompactContext, assertContextWithinLimit } from './chat/contextCompactionService.js';
 import { installAppFeatures } from './renderer/appFeatures.js';
 import './shared/oversize-file-modal.js';
 import './shared/source-link-helper.js';
@@ -215,7 +216,7 @@ export function setupEventListeners(deps) {
             temporaryPrompt = additionalPrompt || globalSettings.continueWritingPrompt || '[系统提示:] 请继续。若当前已无值得继续推进的任务或话题，请输出 [[Flowlock::Stop]] 关闭心流锁心跳。';
         }
 
-        if (globalSettings.enableContextCompaction === true
+        if (isCompactionEnabled(globalSettings)
             && shouldCompactContext(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings)) {
             try {
                 await chatManager.compactContext();
@@ -227,7 +228,7 @@ export function setupEventListeners(deps) {
                 return;
             }
         }
-        if (globalSettings.enableContextCompaction === true) {
+        if (isCompactionEnabled(globalSettings)) {
             try {
                 assertContextWithinLimit(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings);
             } catch (error) {
@@ -261,6 +262,10 @@ export function setupEventListeners(deps) {
         await messageRenderer?.renderMessage(thinkingMessage, false);
         notifySendStateChanged?.();
 
+        const cceCoordinator = chatManager?.getContextContinuityCoordinator?.() || null;
+        const cceTopicRef = formatTopicRef(currentSelectedItem.id, currentTopicId);
+        let cceEnvelope = null;
+
         try {
             const agentConfig = currentSelectedItem.config || currentSelectedItem;
             const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
@@ -268,7 +273,17 @@ export function setupEventListeners(deps) {
                 history: currentChatHistory.filter(msg => msg.id !== thinkingMessage.id),
                 context: { agentId: currentSelectedItem.id, topicId: currentTopicId },
                 temporaryPrompt,
+                settings: globalSettings,
             });
+            if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettings)) {
+                cceEnvelope = cceCoordinator.buildEnvelope({
+                    topicRef: cceTopicRef,
+                    branchRef: 'main',
+                    turnRef: thinkingMessage.id,
+                    messages: messagesForVCP,
+                    ragMode: globalSettings.contextContinuityRagMode,
+                });
+            }
 
             const useStreaming = (agentConfig?.streamOutput !== false);
             const modelConfigForVCP = {
@@ -286,7 +301,8 @@ export function setupEventListeners(deps) {
                 topicId: currentTopicId,
                 isGroupMessage: false,
                 avatarUrl: currentSelectedItem.avatarUrl,
-                avatarColor: (currentSelectedItem.config || currentSelectedItem)?.avatarCalculatedColor
+                avatarColor: (currentSelectedItem.config || currentSelectedItem)?.avatarCalculatedColor,
+                ...(cceEnvelope ? { cceEnvelope } : {}),
             };
 
             onDispatch();
@@ -339,6 +355,22 @@ export function setupEventListeners(deps) {
                         ...scope, category: 'manual-continue-non-stream-terminal',
                     }, finalHistory);
                 }
+                if (cceCoordinator && cceTopicRef && isClientContextContinuityEnabled(globalSettings)) {
+                    if (vcpResponse?.cceCandidate) {
+                        cceCoordinator.noteServerCandidate?.({
+                            topicRef: cceTopicRef,
+                            branchRef: 'main',
+                            turnRef: thinkingMessage.id,
+                            candidate: vcpResponse.cceCandidate,
+                        });
+                    }
+                    cceCoordinator.confirmHistoryPersisted?.({
+                        topicRef: cceTopicRef,
+                        branchRef: 'main',
+                        turnRef: thinkingMessage.id,
+                        messages: finalHistory,
+                    });
+                }
                 // UI failures cannot invalidate an already saved terminal.
                 try {
                     if (refs.currentSelectedItem.get()?.id === scope.itemId
@@ -375,6 +407,13 @@ export function setupEventListeners(deps) {
                 return { nonStreamingSaved: true };
             }
             if (vcpResponse?.streamError) {
+                if (cceCoordinator && cceTopicRef) {
+                    cceCoordinator.abortPendingCandidate?.({
+                        topicRef: cceTopicRef,
+                        branchRef: 'main',
+                        turnRef: thinkingMessage.id,
+                    });
+                }
                 if (vcpResponse.aborted === true) {
                     const placeholderIndex = currentChatHistory.findIndex(
                         msg => msg.id === thinkingMessage.id && msg.isThinking === true
@@ -392,6 +431,13 @@ export function setupEventListeners(deps) {
                 throw new Error(vcpResponse.error || '续写流式请求启动失败');
             }
         } catch (error) {
+            if (cceCoordinator && cceTopicRef) {
+                cceCoordinator.abortPendingCandidate?.({
+                    topicRef: cceTopicRef,
+                    branchRef: 'main',
+                    turnRef: thinkingMessage.id,
+                });
+            }
             console.error('[ContinueWriting] 续写时出错:', error);
             // The placeholder is local only; cleanup must not overwrite newer history.
             const placeholderIndex = currentChatHistory.findIndex(msg => msg.id === thinkingMessage.id);

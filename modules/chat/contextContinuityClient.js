@@ -347,17 +347,12 @@ export function createClientContextContinuityCoordinator({ storage = null, maxPe
             if (!topicRef) return null;
             const st = ensureState(topicRef, branchRef);
             st.committedRevision += 1;
-            const activeStreamTurnMatch = Boolean(
-                st.pendingCandidate
-                && turnRef
-                && st.pendingCandidate.turnRef
-                && st.pendingCandidate.turnRef === turnRef
-                && (!candidateRef || st.pendingCandidate.candidateRef === candidateRef)
-            );
+            const turnMatched = Boolean(turnRef && st.pendingCandidate?.turnRef && st.pendingCandidate.turnRef === turnRef);
+            const withinExpiry = st.pendingCandidate ? st.pendingCandidate.expiresAt > now() : false;
             const matchCand = st.pendingCandidate
                 && (!candidateRef || st.pendingCandidate.candidateRef === candidateRef)
-                && (!turnRef || !st.pendingCandidate.turnRef || st.pendingCandidate.turnRef === turnRef)
-                && (st.pendingCandidate.expiresAt > now() || activeStreamTurnMatch);
+                && (!turnRef || !st.pendingCandidate.turnRef || turnMatched)
+                && (withinExpiry || turnMatched);
             if (matchCand) {
                 st.pendingCommitAck = {
                     candidateRef: st.pendingCandidate.candidateRef,
