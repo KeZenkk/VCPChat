@@ -2054,6 +2054,92 @@ function initialize(mainWindow, context) {
     ipcMain.handle('send-to-vcp', sendToVCP);
 
 
+    ipcMain.handle('vcp-trigger-backend-compaction', async (_event, payload = {}) => {
+        try {
+            const settingsPath = path.join(APP_DATA_ROOT_IN_PROJECT, 'settings.json');
+            if (!await fs.pathExists(settingsPath)) {
+                return { ok: false, error: '未找到 settings.json，无法连接后端压缩服务' };
+            }
+            const settings = await fs.readJson(settingsPath);
+            if (settings.enableVcpCompaction === false) {
+                return {
+                    ok: false,
+                    skipped: true,
+                    reason: 'request-disabled',
+                    error: 'VCP 压缩总开关已关闭，请先开启左侧压缩按钮',
+                };
+            }
+            const vcpUrl = settings.vcpServerUrl;
+            const vcpApiKey = settings.vcpApiKey;
+            if (!vcpUrl || !vcpApiKey) {
+                return { ok: false, error: '请先在设置中配置 VCP 服务器地址与 API Key' };
+            }
+            const rawMessages = Array.isArray(payload?.messages) ? payload.messages : [];
+            if (rawMessages.length === 0) {
+                return { ok: false, error: '当前话题暂无可压缩的历史消息' };
+            }
+            const cleanMessages = stripInternalMessageMetadata(rawMessages).map(msg => {
+                if (!msg || typeof msg !== 'object') return msg;
+                const sanitized = { role: msg.role, content: msg.content };
+                if (msg.name) sanitized.name = msg.name;
+                if (msg.tool_calls) sanitized.tool_calls = msg.tool_calls;
+                if (msg.tool_call_id) sanitized.tool_call_id = msg.tool_call_id;
+                if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) {
+                    sanitized.reasoning_content = msg.reasoning_content;
+                }
+                return sanitized;
+            });
+            const triggerUrl = vcpServerEndpoint(vcpUrl, 'compactionTrigger');
+            const parsedLimit = Number(payload?.contextTokenLimit);
+            const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : undefined;
+            const body = {
+                messages: cleanMessages,
+                ...(typeof payload?.model === 'string' && payload.model ? { model: payload.model } : {}),
+                ...(typeof payload?.sessionId === 'string' && payload.sessionId ? { sessionId: payload.sessionId } : {}),
+                ...(limit ? { contextTokenLimit: limit } : {}),
+                ...(payload?.flowlock === true ? { flowlock: true } : {}),
+                ...(typeof payload?.requestId === 'string' && payload.requestId ? { requestId: payload.requestId } : {}),
+                ...(payload?.vcpchatExtensions && typeof payload.vcpchatExtensions === 'object'
+                    ? { vcpchatExtensions: payload.vcpchatExtensions }
+                    : {}),
+            };
+            const timeoutSignal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(180_000) : undefined;
+            const response = await fetch(triggerUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${vcpApiKey}`,
+                },
+                body: JSON.stringify(body),
+                ...(timeoutSignal ? { signal: timeoutSignal } : {}),
+            });
+            const text = await response.text();
+            let parsed = null;
+            try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+            if (!response.ok) {
+                const errMsg = parsed?.error || `HTTP ${response.status}`;
+                return {
+                    ok: false,
+                    status: response.status,
+                    skipped: parsed?.skipped === true,
+                    reason: parsed?.reason || '',
+                    error: errMsg,
+                };
+            }
+            return parsed && typeof parsed === 'object'
+                ? { ok: parsed.ok !== false, ...parsed }
+                : { ok: false, error: '后端返回格式无效' };
+        } catch (error) {
+            return {
+                ok: false,
+                error: error?.name === 'TimeoutError'
+                    ? '后端压缩请求超时（180s）'
+                    : (error?.message || '调用后端压缩端点失败'),
+            };
+        }
+    });
+
+
     ipcMain.handle('tool-loop:compression-ready', (event, messageId, needed) => {
         const reservation = activeHandoffs.get(messageId);
         if (!reservation || reservation.sender !== event.sender) {

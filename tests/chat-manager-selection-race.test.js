@@ -168,6 +168,7 @@ function createFixture(options = {}) {
         },
         getAgentConfig: async itemId => configs[itemId],
         getAgentGroupConfig: async itemId => configs[itemId],
+        triggerBackendCompaction: async () => ({ ok: true, changed: false, skipped: true, reason: 'too-short' }),
         createNewTopicForAgent: itemId => {
             const pending = deferred();
             const requests = createTopicRequests.get(itemId) || [];
@@ -1379,7 +1380,7 @@ test('frontend compaction is retired: compactContext is a safe no-op and oversiz
 
         const compactResult = await fixture.chatManager.compactContext();
         assert.equal(compactResult?.skipped, true);
-        assert.equal(compactResult?.reason, 'frontend-compaction-retired');
+        assert.equal(compactResult?.reason, 'too-short');
 
         const input = fixture.window.document.getElementById('messageInput');
         input.value = '请阅读';

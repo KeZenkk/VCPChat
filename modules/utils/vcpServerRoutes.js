@@ -7,6 +7,7 @@
     const paths = Object.freeze({
         chat: '/v1/chat/completions',
         chatWithTools: '/v1/chatvcp/completions',
+        compactionTrigger: '/v1/compaction/trigger',
         models: '/v1/models',
         interrupt: '/v1/interrupt',
         humanTool: '/v1/human/tool',
