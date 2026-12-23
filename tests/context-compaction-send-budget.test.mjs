@@ -21,7 +21,7 @@ test('send budget follows the message window and does not read encoded media', a
     assert.equal(mediaReads, 0);
 });
 
-test('send budget counts refreshed live text and expanded workspace prompt', async () => {
+test('send budget counts refreshed live text and expanded workspace prompt without prematurely blocking backend compaction', async () => {
     const pendingMessage = {
         id: 'u', role: 'user', content: '看看',
         attachments: [{
@@ -29,7 +29,7 @@ test('send budget counts refreshed live text and expanded workspace prompt', asy
             _fileManagerData: { isLiveReference: true, extractedText: '短' },
         }],
     };
-    await assert.rejects(preflightContextSend({
+    const result = await preflightContextSend({
         context,
         electronAPI: {
             async getTextContent() { return { text: '文'.repeat(400) }; },
@@ -38,5 +38,7 @@ test('send budget counts refreshed live text and expanded workspace prompt', asy
         agentConfig: { contextTokenLimit: 500, systemPrompt: '{{VCPChatWorkSpace}}' },
         history: [],
         pendingMessage,
-    }), /超过上限 500/);
+    });
+    assert.equal(result.shouldCompact, false);
+    assert.ok(result.tokens > 500, '应准确统计实时附件与工作区展开后的估算 token，但放行交由后端压缩接管');
 });

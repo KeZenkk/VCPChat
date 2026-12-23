@@ -4,8 +4,265 @@ import { extractAnchors, flattenContent } from './contextCompactionFidelity.js';
 import { extractOpenIssueWindows } from './contextCompactionContinuity.js';
 import { expandHostedHistoryMessage } from './hostedToolHistory.js';
 import { hostedToolName, readHostedToolFields } from './hostedToolFields.js';
-import { projectForgeHistory, inheritForgeStages, renderForgeStages } from './contextCompactionForge.js';
-import { projectVersion2History } from './forgeCompaction/index.js';
+
+const RECEIPT_END_SOURCE = /<<<\[(?:END_ROLE_DIVIDE_USER|VCP_TOOL_BATCH_END:[^\]]+)\]>>>/gu;
+const FLOWLOCK_NEXT_START_RE = /\[\[Flowlock::NextPrompt(?:::[ \t]*compact)?\]\]/gi;
+const FLOWLOCK_NEXT_END = '[[/Flowlock::NextPrompt]]';
+const STRIP_CONTROLS_CACHE = new WeakMap();
+
+function isReceiptSegment(segment) {
+    return segment?.receipt === true || (typeof segment?.content === 'string'
+        && /<<<\[(?:END_ROLE_DIVIDE_USER|VCP_TOOL_BATCH_END:)/u.test(segment.content));
+}
+
+function mergeShadowSpan(map, span) {
+    if (!span || typeof span !== 'object' || typeof span.messageId !== 'string' || !span.messageId) return;
+    const whole = span.wholeMessage !== false;
+    const normalized = whole
+        ? { messageId: span.messageId, wholeMessage: true }
+        : {
+            messageId: span.messageId,
+            wholeMessage: false,
+            startTurn: Number.isSafeInteger(span.startTurn) ? span.startTurn : 0,
+            endTurn: Number.isSafeInteger(span.endTurn) ? span.endTurn : 0,
+        };
+    const existing = map.get(span.messageId);
+    if (!existing) { map.set(span.messageId, normalized); return; }
+    if (existing.wholeMessage || normalized.wholeMessage) {
+        map.set(span.messageId, { messageId: span.messageId, wholeMessage: true });
+        return;
+    }
+    map.set(span.messageId, {
+        messageId: span.messageId,
+        wholeMessage: false,
+        startTurn: Math.min(existing.startTurn, normalized.startTurn),
+        endTurn: Math.max(existing.endTurn, normalized.endTurn),
+    });
+}
+
+function replaceMessageText(message, text) {
+    if (typeof message.content === 'string') return { ...message, content: text };
+    if (Array.isArray(message.content) && message.content.length === 1
+        && message.content[0]?.type === 'text' && typeof message.content[0].text === 'string') {
+        return { ...message, content: [{ ...message.content[0], text }] };
+    }
+    return { ...message, content: text };
+}
+
+function stripInlineFlowlockNextPrompt(text) {
+    const source = typeof text === 'string' ? text : '';
+    if (!source || !/flowlock::nextprompt/i.test(source)) return source;
+    if (typeof globalThis.flowlockProtocol?.stripNextPromptBlocks === 'function') {
+        return globalThis.flowlockProtocol.stripNextPromptBlocks(source);
+    }
+    const toolRanges = collectToolResultRanges(source);
+    const codeRanges = collectCodeDomainsOutsideToolResults(source, toolRanges);
+    const chars = source.split('');
+    for (const range of [...toolRanges, ...codeRanges]) {
+        for (let i = Math.max(0, range.start); i < Math.min(chars.length, range.end); i++) {
+            if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+        }
+    }
+    const safe = chars.join('');
+    const ranges = [];
+    FLOWLOCK_NEXT_START_RE.lastIndex = 0;
+    let match;
+    while ((match = FLOWLOCK_NEXT_START_RE.exec(safe)) !== null) {
+        const close = safe.indexOf(FLOWLOCK_NEXT_END, match.index + match[0].length);
+        if (close === -1) {
+            FLOWLOCK_NEXT_START_RE.lastIndex = match.index + match[0].length;
+            continue;
+        }
+        const end = close + FLOWLOCK_NEXT_END.length;
+        ranges.push({ start: match.index, end });
+        FLOWLOCK_NEXT_START_RE.lastIndex = Math.max(end, match.index + match[0].length);
+    }
+    if (!ranges.length) return source;
+    return removeRanges(source, ranges).replace(/[ \t]+\r?\n/gu, '\n').replace(/\n{3,}/gu, '\n\n');
+}
+
+function stripMessageControls(message) {
+    if (!message || isContextCheckpoint(message) || message.role === 'user' || message.role === 'system') return message;
+    if (Array.isArray(message.assistantSegments)) {
+        const segs = message.assistantSegments;
+        const cached = STRIP_CONTROLS_CACHE.get(message);
+        if (cached && cached.segsRef === segs && cached.segsLen === segs.length && cached.contentRef === message.content) {
+            let same = true;
+            for (let i = 0; i < segs.length; i++) {
+                if (cached.segContents[i] !== segs[i]?.content) { same = false; break; }
+            }
+            if (same) return cached.result;
+        }
+        let changed = false;
+        const segContents = new Array(segs.length);
+        const segments = segs.map((segment, i) => {
+            segContents[i] = segment?.content;
+            if (typeof segment?.content !== 'string') return segment;
+            const stripped = stripInlineFlowlockNextPrompt(segment.content);
+            if (stripped === segment.content) return segment;
+            changed = true;
+            return { ...segment, content: stripped };
+        });
+        const result = !changed
+            ? message
+            : { ...message, assistantSegments: segments, content: segments.map(segment => segment?.content ?? '').join('') };
+        STRIP_CONTROLS_CACHE.set(message, { segsRef: segs, segsLen: segs.length, contentRef: message.content, segContents, result });
+        return result;
+    }
+    if (typeof message.content === 'string') {
+        const cached = STRIP_CONTROLS_CACHE.get(message);
+        if (cached && cached.contentRef === message.content && cached.segsRef === null) return cached.result;
+        const stripped = stripInlineFlowlockNextPrompt(message.content);
+        const result = stripped === message.content ? message : { ...message, content: stripped };
+        STRIP_CONTROLS_CACHE.set(message, { segsRef: null, contentRef: message.content, result });
+        return result;
+    }
+    if (Array.isArray(message.content) && message.content.length === 1
+        && message.content[0]?.type === 'text' && typeof message.content[0].text === 'string') {
+        const stripped = stripInlineFlowlockNextPrompt(message.content[0].text);
+        return stripped === message.content[0].text
+            ? message : { ...message, content: [{ ...message.content[0], text: stripped }] };
+    }
+    return message;
+}
+
+function sliceHostedMessageAfterTurn(message, endTurn) {
+    if (!Array.isArray(message?.assistantSegments)) return null;
+    const flat = message.assistantSegments.map(segment => segment?.content ?? '').join('');
+    if (typeof message.content === 'string' && flat !== message.content) return null;
+    let turns = 0;
+    let boundary = -1;
+    for (let index = 0; index < message.assistantSegments.length; index++) {
+        if (!isReceiptSegment(message.assistantSegments[index])) continue;
+        if (turns === Math.max(0, Number.isSafeInteger(endTurn) ? endTurn : 0)) {
+            boundary = index + 1;
+            break;
+        }
+        turns += 1;
+    }
+    if (boundary === -1) return null;
+    const assistantSegments = message.assistantSegments.slice(boundary);
+    return {
+        ...message,
+        assistantSegments,
+        content: assistantSegments.map(segment => segment?.content ?? '').join(''),
+    };
+}
+
+function slicePlainMessageAfterTurn(message, endTurn) {
+    const text = flattenContent(message?.content);
+    const marks = [...text.matchAll(RECEIPT_END_SOURCE)];
+    const mark = marks[Math.max(0, Number.isSafeInteger(endTurn) ? endTurn : 0)];
+    if (!mark) return null;
+    const boundary = mark.index + mark[0].length;
+    return replaceMessageText(message, text.slice(boundary));
+}
+
+/**
+ * Read-only compatibility projection for historical v2 shadowed-span checkpoints.
+ * Never generates new checkpoints and never mutates stored topic history.
+ */
+export function projectVersion2History(effectiveHistory, options = {}) {
+    const history = Array.isArray(effectiveHistory) ? effectiveHistory : [];
+    const warnings = Array.isArray(options.warnings) ? options.warnings : [];
+    const checkpoints = [];
+    history.forEach((message, index) => {
+        if (isV2ContextCheckpoint(message)) checkpoints.push({ message, index, checkpoint: message.contextCompaction });
+    });
+    if (!checkpoints.length) {
+        return options.stripFlowlockControls === false ? history.slice() : history.map(stripMessageControls);
+    }
+    const checkpointByIndex = new Map(checkpoints.map(item => [item.index, item]));
+    const checkpointByMessageId = new Map();
+    for (const item of checkpoints) {
+        if (typeof item.message.id === 'string' && item.message.id && !checkpointByMessageId.has(item.message.id)) {
+            checkpointByMessageId.set(item.message.id, item);
+        }
+    }
+    const shadowedCheckpointIndexes = new Set();
+    const shadowMap = new Map();
+    for (const item of checkpoints) {
+        const spans = Array.isArray(item.checkpoint.shadowedSpans) ? item.checkpoint.shadowedSpans : [];
+        for (const span of spans) {
+            mergeShadowSpan(shadowMap, span);
+            if (span?.wholeMessage === false || typeof span?.messageId !== 'string') continue;
+            const target = checkpointByMessageId.get(span.messageId);
+            if (target && target.index < item.index) shadowedCheckpointIndexes.add(target.index);
+        }
+    }
+    const activeCheckpoints = checkpoints.filter(item => !shadowedCheckpointIndexes.has(item.index));
+    const activeCheckpointSet = new Set(activeCheckpoints.map(item => item.index));
+    const existingMessageIds = new Set();
+    for (let index = 0; index < history.length; index++) {
+        if (checkpointByIndex.has(index)) continue;
+        const id = history[index]?.id;
+        if (typeof id === 'string' && id) existingMessageIds.add(id);
+    }
+    const anchorMap = new Map();
+    for (const item of activeCheckpoints) {
+        const anchor = item.checkpoint.anchorMessageId;
+        if (typeof anchor !== 'string' || !anchor || !existingMessageIds.has(anchor)) continue;
+        const list = anchorMap.get(anchor) || [];
+        list.push(item);
+        anchorMap.set(anchor, list);
+    }
+    for (const list of anchorMap.values()) list.sort((left, right) => left.index - right.index);
+    const inserted = new Set();
+    const output = [];
+    const insertAnchored = messageId => {
+        const list = anchorMap.get(messageId) || [];
+        for (const item of list) {
+            if (inserted.has(item.index)) continue;
+            inserted.add(item.index);
+            output.push(item.message);
+        }
+    };
+    for (let index = 0; index < history.length; index++) {
+        const message = history[index];
+        const messageId = typeof message?.id === 'string' ? message.id : null;
+        if (messageId) insertAnchored(messageId);
+        const checkpointItem = checkpointByIndex.get(index);
+        if (checkpointItem) {
+            if (activeCheckpointSet.has(index) && !inserted.has(index)) {
+                const anchor = checkpointItem.checkpoint.anchorMessageId;
+                if (typeof anchor !== 'string' || !anchor || !existingMessageIds.has(anchor)) {
+                    inserted.add(index);
+                    output.push(checkpointItem.message);
+                }
+            }
+            continue;
+        }
+        if (messageId && shadowMap.has(messageId)) {
+            const span = shadowMap.get(messageId);
+            if (span.wholeMessage) continue;
+            let projected = null;
+            if (Array.isArray(message.assistantSegments)) {
+                projected = sliceHostedMessageAfterTurn(message, span.endTurn);
+                if (!projected) {
+                    warnings.push(`半遮蔽失败：${messageId} 的轮次边界不可定位，已保留原文`);
+                    projected = message;
+                } else if (!projected.assistantSegments.length) {
+                    continue;
+                }
+            } else {
+                projected = slicePlainMessageAfterTurn(message, span.endTurn);
+                if (!projected) {
+                    warnings.push(`半遮蔽失败：${messageId} 无闭合批次边界，已保留原文`);
+                    projected = message;
+                }
+            }
+            output.push(options.stripFlowlockControls === false ? projected : stripMessageControls(projected));
+            continue;
+        }
+        output.push(options.stripFlowlockControls === false ? message : stripMessageControls(message));
+    }
+    for (const item of activeCheckpoints) {
+        if (inserted.has(item.index)) continue;
+        inserted.add(item.index);
+        output.push(item.message);
+    }
+    return output;
+}
 
 export const COMPACTION_KIND = 'vchat-context-checkpoint';
 
@@ -69,7 +326,7 @@ export function projectContextHistory(history = [], options = {}) {
     const v2Projected = projectVersion2History(clean, {
         stripFlowlockControls: options.stripFlowlockControls === true,
     });
-    return projectForgeHistory(v2Projected);
+    return { history: v2Projected, stages: [] };
 }
 
 function removeRanges(text, ranges) {
@@ -216,17 +473,9 @@ export function prepareCompactionState(history = []) {
     const effective = effectiveContextHistory(history);
     const previous = isContextCheckpoint(effective[0]) ? effective[0] : null;
     const diaries = (previous?.contextCompaction.diaries || []).map(diary => ({ ...diary }));
-    const inherited = inheritForgeStages(history, previous?.contextCompaction.forgeState);
-    const warnings = [...(previous?.contextCompaction.warnings || []), ...inherited.warnings];
-    const inheritedState = { version: 1, stages: inherited.stages };
-    // Reserve inherited metadata first; never silently trim an older stage to admit a new fold.
-    const projection = projectForgeHistory(effective, {
-        maxLedgerChars: Math.max(0, 24000 - JSON.stringify(inheritedState).length),
-    });
-    const forgeStages = [...inherited.stages, ...projection.stages];
-    const forgeState = forgeStages.length ? { version: 1, stages: forgeStages } : undefined;
+    const warnings = [...(previous?.contextCompaction.warnings || [])];
     const hostedAuditSources = [];
-    const messages = projection.history.flatMap(message => {
+    const messages = effective.flatMap(message => {
         if (isContextCheckpoint(message)) {
             return [{ role: 'user', content: message.contextCompaction.checkpoint }];
         }
@@ -270,7 +519,6 @@ export function prepareCompactionState(history = []) {
         messages, diaries, hostedAuditSources, warnings: [...new Set(warnings)], sourceCount: effective.length,
         previousCheckpoint: previous ? previous.contextCompaction.checkpoint : null,
         previousAuditMissing,
-        ...(forgeState ? { forgeState, forgeText: renderForgeStages(forgeStages) } : {}),
     };
 }
 

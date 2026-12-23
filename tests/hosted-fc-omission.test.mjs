@@ -4,8 +4,13 @@ import assert from 'node:assert/strict';
 import { expandHostedHistoryMessage } from '../modules/chat/hostedToolHistory.js';
 import { assembleRequestMessages } from '../modules/chat/chatContextPipeline.js';
 import { buildOutboundAnchors } from '../modules/chat/contextContinuityClient.js';
-import { buildVirtualEventStream } from '../modules/chat/forgeCompaction/virtualLog.js';
-import { extractSpanFacts } from '../modules/chat/forgeCompaction/facts.js';
+import { projectVersion2History } from '../modules/chat/contextCompactionState.js';
+import {
+    assertContextWithinLimit,
+    isCompactionEnabled,
+    preflightContextSend,
+    shouldCompactContext,
+} from '../modules/chat/contextCompactionService.js';
 import { setToolResultHidden } from '../modules/renderer/toolResultRegions.js';
 
 const TS = '2026-12-23T21:55:00.000+08:00';
@@ -49,119 +54,83 @@ function mkSnapshot(enabled = true) {
 }
 
 // ---------------------------------------------------------------------------
-// P0: CCE / Forge compaction ledger pairing & honest summary retirement
+// Legacy v2 checkpoint read compatibility & frontend compaction retirement
 // ---------------------------------------------------------------------------
 
-test('P0: hosted tool_results with summary-only receipt pairs real EditCode/Bash facts and retires pending calls', () => {
-    const receipt = mkSummaryReceipt('ProjectForge 调用成功；ProjectForge 调用成功。');
-    const msg = {
-        id: 'a_p0_full',
-        role: 'assistant',
-        content: `开工${receipt}搞定`,
-        assistantSegments: [
-            { content: '开工' },
-            {
-                tool_calls: [
-                    mkCall('c_edit', 'ProjectForge', { command: 'EditCode', projectId: 'pyjck', path: 'modules/chat/a.js' }),
-                    mkCall('c_bash', 'ProjectForge', { command: 'Bash', projectId: 'pyjck', script: 'node --test tests/a.test.mjs' }),
-                ],
+test('legacy v2 compatibility: projectVersion2History shadows old v2 checkpoint spans without mutating history', () => {
+    const rawHistory = [
+        { id: 'u0', role: 'user', content: '原始任务说明' },
+        { id: 'a1', role: 'assistant', content: '旧阶段输出 A' },
+        {
+            id: 'cp_v2',
+            role: 'user',
+            content: '<context_checkpoint>\n## 旧版 v2 摘要\n</context_checkpoint>',
+            contextCompaction: {
+                kind: 'vchat-context-checkpoint',
+                version: 2,
+                tier: 'T1',
+                checkpoint: '<context_checkpoint>\n## 旧版 v2 摘要\n</context_checkpoint>',
+                anchorMessageId: 'a1',
+                shadowedSpans: [{ messageId: 'a1', wholeMessage: true }],
             },
-            {
-                content: receipt,
-                receipt: true,
-                tool_results: [
-                    {
-                        tool_call_id: 'c_edit',
-                        content: '## ✅ 已写入 · `modules/chat/a.js`\n- 节点 `n2001` · 批次 `b2001`\n### Diff (+4 -1)',
-                    },
-                    {
-                        tool_call_id: 'c_bash',
-                        content: 'Bash: exited (exit 0)\nℹ pass 12\nℹ fail 0\n🧾 **真值收据 [PASS]**（node-test）：12 passed, 0 failed',
-                    },
-                ],
-            },
-            { content: '搞定' },
-        ],
-    };
+        },
+        { id: 'u2', role: 'user', content: '继续下一阶段' },
+    ];
+    const snapshotBefore = JSON.stringify(rawHistory);
+    const projected = projectVersion2History(rawHistory);
 
-    const events = buildVirtualEventStream([msg]);
-    const facts = extractSpanFacts(events);
-
-    assert.equal(facts.pendingShells.length, 0, '已配对真实 tool_results 的托管调用不得再列为待续未验证');
-    assert.ok(
-        facts.items.some(i => i.path === 'modules/chat/a.js' && i.op === 'edit' && i.batchId === 'b2001'),
-        '真实 EditCode tool_results 应落入 items 已落盘事实',
-    );
-    assert.ok(
-        facts.tests.some(t => t.status === 'passed'),
-        '真实 Bash 真值收据应落入 tests.passed',
-    );
+    assert.equal(JSON.stringify(rawHistory), snapshotBefore, '只读投影绝不得修改本地 history.json 内存数组');
+    assert.deepEqual(projected.map(m => m.id), ['u0', 'cp_v2', 'u2']);
 });
 
-test('P0: summary-only success without raw tool_results retires pending without fabricating landed file writes', () => {
-    const receipt = mkSummaryReceipt('ProjectForge 调用成功；PowerShellExecutor 调用成功。');
-    const msg = {
-        id: 'a_p0_summary_only',
+test('legacy v2 compatibility: projectVersion2History retains unsliced trailing segments in partially shadowed bubble', () => {
+    const partialMsg = {
+        id: 'a_half',
         role: 'assistant',
-        content: `${receipt}完成`,
+        content: '前半段已压[回执]后半段保留',
         assistantSegments: [
-            {
-                tool_calls: [
-                    mkCall('c_edit_no_raw', 'ProjectForge', { command: 'EditCode', projectId: 'pyjck', path: 'modules/chat/ghost.js' }),
-                    mkCall('c_ps_no_raw', 'PowerShellExecutor', { command: 'ExecutePowerShell', powershell: 'git status' }),
-                ],
-            },
-            {
-                content: receipt,
-                receipt: true,
-                tool_results: [
-                    { tool_call_id: 'c_edit_no_raw', content: '原始结果保留上下文摘要' },
-                    { tool_call_id: 'c_ps_no_raw', content: '原始结果保留上下文摘要' },
-                ],
-            },
-            { content: '完成' },
+            { content: '前半段已压' },
+            { content: '[回执]', receipt: true },
+            { content: '后半段保留' },
         ],
     };
-
-    const events = buildVirtualEventStream([msg]);
-    const facts = extractSpanFacts(events);
-
-    assert.equal(facts.pendingShells.length, 0, '后端摘要已明确确认调用成功时应退役待续，而非制造假待续');
-    assert.equal(
-        facts.items.some(i => i.path === 'modules/chat/ghost.js'),
-        false,
-        '仅有成功摘要而无真实落盘回执时，绝不得伪造已落盘文件状态',
-    );
+    const projected = projectVersion2History([
+        partialMsg,
+        {
+            id: 'cp_half',
+            role: 'user',
+            content: '<context_checkpoint>半气泡摘要</context_checkpoint>',
+            contextCompaction: {
+                kind: 'vchat-context-checkpoint',
+                version: 2,
+                tier: 'T1',
+                checkpoint: '<context_checkpoint>半气泡摘要</context_checkpoint>',
+                shadowedSpans: [{ messageId: 'a_half', wholeMessage: false, endTurn: 0 }],
+            },
+        },
+    ]);
+    assert.equal(projected.length, 2);
+    assert.equal(projected[0].id, 'a_half');
+    assert.equal(projected[0].content, '后半段保留');
+    assert.equal(projected[0].assistantSegments.length, 1);
+    assert.equal(projected[1].id, 'cp_half');
 });
 
-test('P0: summary-reported failure or unclosed missing receipt stays unresolved', () => {
-    const failReceipt = mkSummaryReceipt('ProjectForge 调用失败；ProjectForge 调用成功。');
-    const msg = {
-        id: 'a_p0_fail',
-        role: 'assistant',
-        content: `${failReceipt}未完成`,
-        assistantSegments: [
-            {
-                tool_calls: [
-                    mkCall('c_fail', 'ProjectForge', { command: 'Query', projectId: 'pyjck' }),
-                    mkCall('c_ok', 'ProjectForge', { command: 'GetProject', projectId: 'pyjck' }),
-                ],
-            },
-            { content: failReceipt, receipt: true },
-            { tool_calls: [mkCall('c_aborted', 'ProjectForge', { command: 'Bash', projectId: 'pyjck', script: 'node --test' })] },
-            { content: '未完成' },
-        ],
-    };
+test('frontend compaction retirement: triggers stay disabled and oversized history is not blocked before backend', async () => {
+    assert.equal(isCompactionEnabled({ enableContextCompaction: true, enableVcpCompaction: true }), false);
+    assert.equal(shouldCompactContext({ tokens: 900_000, limit: 100_000, settings: { enableContextCompaction: true } }), false);
+    assert.equal(assertContextWithinLimit({ tokens: 900_000, limit: 100_000 }), undefined);
 
-    const events = buildVirtualEventStream([msg]);
-    const facts = extractSpanFacts(events);
-
-    assert.ok(facts.pendingShells.length >= 1, '未收到任何回执的中断调用必须保留为待续未验证');
-    assert.ok(
-        facts.openIssues.some(i => /ProjectForge|失败|failed/i.test(i.text || String(i)))
-        || facts.pendingShells.some(p => p.command === 'Bash'),
-        '失败调用或中断调用不得被误当作成功退役',
-    );
+    const res = await preflightContextSend({
+        context: { agentId: 'a1', topicId: 't1' },
+        electronAPI: {},
+        agentConfig: { contextTokenLimit: 500 },
+        settings: { enableContextCompaction: true, enableVcpCompaction: true },
+        history: [{ id: 'u1', role: 'user', content: '很长'.repeat(600) }],
+        pendingMessage: { id: 'u2', role: 'user', content: '继续' },
+    });
+    assert.equal(res.shouldCompact, false);
+    assert.ok(res.tokens > 500);
 });
 
 // ---------------------------------------------------------------------------

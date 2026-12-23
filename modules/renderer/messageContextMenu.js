@@ -2,7 +2,6 @@ import { reconcileEditedAssistantSegments } from '../chat/hostedToolHistory.js';
 import { identifyToolCard, removeToolCard, toolCardRevision } from './toolCardHistoryEdit.js';
 // modules/renderer/messageContextMenu.js
 import { effectiveContextHistory, isContextCheckpoint } from '../chat/contextCompactionState.js';
-import { assertContextWithinLimit, isCompactionEnabled } from '../chat/contextCompactionService.js';
 import { assembleRequestMessages, joinAgentTopicHistoryPath } from '../chat/chatContextPipeline.js';
 import {
     buildOutboundAnchors,
@@ -295,37 +294,6 @@ function showContextMenu(event, messageItem, message) {
             }
         }
 
-        if (currentSelectedItemVal.type === 'agent' && contextMenuDependencies.compactContext) {
-            const compactOption = ownerDocument.createElement('div');
-            compactOption.className = 'context-menu-item';
-            compactOption.innerHTML = '<i class="fas fa-compress-alt" aria-hidden="true"></i> 压缩前文';
-            compactOption.title = '压缩截至本楼层（含本条）的前文，在本楼层后插入压缩点，后续消息保持不变';
-            compactOption.onclick = async () => {
-                closeContextMenu();
-                try {
-                    if (!message.id) throw new Error('该楼层缺少消息标识，无法定位压缩点');
-                    await contextMenuDependencies.compactContext({
-                        scope: { itemId: currentSelectedItemVal.id, itemType: currentSelectedItemVal.type, topicId: currentTopicIdVal },
-                        throughMessageId: message.id,
-                    });
-                }
-                catch (error) {
-                    uiHelper.showToastNotification(`压缩失败：${error.message}`, 'error');
-                    if (error.compactionDiagnostic && typeof electronAPI?.openTextInNewWindow === 'function') {
-                        try {
-                            await electronAPI.openTextInNewWindow(
-                                error.compactionDiagnostic,
-                                '上下文压缩失败：模型返回原文',
-                                ownerDocument.body.classList.contains('light-theme') ? 'light' : 'dark'
-                            );
-                        } catch (diagnosticError) {
-                            console.error('[ContextCompaction] Failed to open response diagnostic:', diagnosticError);
-                        }
-                    }
-                }
-            };
-            menu.appendChild(compactOption);
-        }
         const copyOption = ownerDocument.createElement('div');
         copyOption.classList.add('context-menu-item');
         copyOption.innerHTML = `<i class="fas fa-copy"></i> 复制文本`;
@@ -1156,15 +1124,6 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
     }
 
     const historyForRegeneration = effectiveContextHistory(currentChatHistoryArray.slice(0, originalMessageIndex));
-    if (isCompactionEnabled(globalSettingsVal) && currentSelectedItemVal.type === 'agent') {
-        // 先检查再截断历史：超出上限时不动现有回复。
-        try {
-            assertContextWithinLimit(historyForRegeneration, currentSelectedItemVal.config || currentSelectedItemVal, '', globalSettingsVal);
-        } catch (error) {
-            uiHelper.showToastNotification(`重新生成未启动：${error.message}`, 'error');
-            return;
-        }
-    }
     const regenerationBaseline = structuredClone(currentChatHistoryArray);
     const messagesToRemove = currentChatHistoryArray.slice(originalMessageIndex);
 

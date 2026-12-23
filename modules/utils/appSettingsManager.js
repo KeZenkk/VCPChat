@@ -271,8 +271,6 @@ class SettingsManager extends EventEmitter {
         super();
         this.settingsPath = settingsPath;
         this.sessionPath = path.join(path.dirname(settingsPath), 'session.json');
-        this.compactionConfigPath = path.join(path.dirname(settingsPath), 'contextCompaction.config.json');
-        this.compactionConfigTimestamp = 0;
         this.queue = [];
         this.processing = false;
         this.cache = null;
@@ -509,59 +507,6 @@ class SettingsManager extends EventEmitter {
         }
     }
 
-    defaultCompactionConfigFile() {
-        return {
-            schemaVersion: 2,
-            models: {
-                primary: '',
-                fallback: '',
-                sidecar: '',
-                preferFileModels: false,
-            },
-            thresholds: {
-                autoCompactRatio: 0.85,
-                hostedFcAutoCapTokens: 350000,
-                remindTokens: 260000,
-                minT1BellyTokens: 3000,
-                minFlowlockCompactTokens: 4000,
-                recentTailMinTurns: 4,
-                recentTailMaxTokens: 40000,
-                flowlockFallbackTailRounds: 2,
-                gainMinSavedTokens: 2000,
-                gainMinRatio: 0.15,
-                maxBlockChars: 64000,
-            },
-            circuitBreaker: {
-                failureThreshold: 3,
-                cooldownMs: 300000,
-            },
-            prompts: {
-                sidecarSystem: '',
-                t2System: '',
-                generalSystem: '',
-                extraConstraints: '',
-            },
-        };
-    }
-
-    async readCompactionConfigFile() {
-        try {
-            const raw = await fs.readFile(this.compactionConfigPath, 'utf8');
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-            return this.defaultCompactionConfigFile();
-        } catch (error) {
-            if (error?.code === 'ENOENT') {
-                const seeded = this.defaultCompactionConfigFile();
-                await fs.ensureDir(path.dirname(this.compactionConfigPath)).catch(() => {});
-                await replaceFile(this.compactionConfigPath, `${JSON.stringify(seeded, null, 2)}\n`).catch(() => {});
-                return seeded;
-            }
-            console.warn('[SettingsManager] Failed to parse contextCompaction.config.json, using defaults:', error.message);
-            return this.defaultCompactionConfigFile();
-        }
-    }
-
     async writeSessionState(sessionData) {
         if (!sessionData || typeof sessionData !== 'object') return;
         try {
@@ -599,59 +544,37 @@ class SettingsManager extends EventEmitter {
 
     async readSettings({ fresh = false } = {}) {
         try {
-            // 使用缓存机制减少文件读取，同时跟踪 contextCompaction.config.json 热修改
-            const [stats, compactionStats] = await Promise.all([
-                fs.stat(this.settingsPath).catch(() => null),
-                fs.stat(this.compactionConfigPath).catch(() => null),
-            ]);
-            const compactionMtime = compactionStats ? compactionStats.mtimeMs : -1;
-            if (!fresh && stats && this.cache
-                && stats.mtimeMs <= this.cacheTimestamp
-                && compactionMtime >= 0
-                && compactionMtime === this.compactionConfigTimestamp) {
+            const stats = await fs.stat(this.settingsPath).catch(() => null);
+            if (!fresh && stats && this.cache && stats.mtimeMs <= this.cacheTimestamp) {
                 return { ...this.cache };
             }
             const settings = this.parseSettings(await fs.readFile(this.settingsPath, 'utf8'));
-            const [session, compactionConfig] = await Promise.all([
-                this.readSessionState(),
-                this.readCompactionConfigFile(),
-            ]);
+            const session = await this.readSessionState();
             if (session && typeof session === 'object') {
                 for (const key of SESSION_KEYS) {
                     if (key in session) settings[key] = session[key];
                 }
             }
-            const postCompactionStats = await fs.stat(this.compactionConfigPath).catch(() => null);
-            settings.contextCompactionConfig = compactionConfig;
             this.cache = settings;
             this.cacheTimestamp = stats ? stats.mtimeMs : Date.now();
-            this.compactionConfigTimestamp = postCompactionStats ? postCompactionStats.mtimeMs : -1;
             return { ...settings };
         } catch (error) {
             const recovered = await this.readBackup();
             if (recovered) {
                 console.warn(`Settings unreadable (${error.code || error.message}); recovered from backup.`);
-                const [session, compactionConfig] = await Promise.all([
-                    this.readSessionState(),
-                    this.readCompactionConfigFile(),
-                ]);
+                const session = await this.readSessionState();
                 if (session && typeof session === 'object') {
                     for (const key of SESSION_KEYS) {
                         if (key in session) recovered[key] = session[key];
                     }
                 }
-                recovered.contextCompactionConfig = compactionConfig;
                 return { ...recovered };
             }
             // Read-only callers may display defaults; updates are guarded by readForUpdate().
             if (error.code === 'ENOENT') {
                 const settings = { ...this.defaultSettings };
-                const [session, compactionConfig] = await Promise.all([
-                    this.readSessionState(),
-                    this.readCompactionConfigFile(),
-                ]);
+                const session = await this.readSessionState();
                 for (const key of SESSION_KEYS) if (session && Object.hasOwn(session, key)) settings[key] = session[key];
-                settings.contextCompactionConfig = compactionConfig;
                 return settings;
             }
             console.error('Error reading settings and no valid backup:', error);
@@ -711,7 +634,7 @@ class SettingsManager extends EventEmitter {
             await this.writeSessionState(sessionPayload);
         }
 
-        // 仅将持久偏好设置写入 settings.json（独立配置文件 contextCompaction.config.json 不混入主设置）
+        // 仅将持久偏好设置写入 settings.json
         const durableSettings = { ...validated };
         delete durableSettings.contextCompactionConfig;
         for (const key of SESSION_KEYS) {

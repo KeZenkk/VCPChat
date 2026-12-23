@@ -43,7 +43,7 @@ test('mixed: explicit mark keeps just its pair; invalid pair never emits danglin
  const h=bubble(true),m=expand(h,slim);assert.deepEqual(m.flatMap(x=>(x.tool_calls||[]).map(t=>t.id)),['b']);assert.deepEqual(m.filter(x=>x.role==='tool').map(x=>x.content),['kept-b']);assert.ok(!JSON.stringify(m).includes('a-private-script'));h.assistantSegments[1].tool_calls[1].id='a';assert.ok(!expand(h,slim).some(x=>x.tool_calls||x.role==='tool'));
 });
 test('preflight follows replay policy and does not use legacy inflated anchors after folding',async()=>{
- const a=opts(),b=opts(true);for(const o of [a,b])o.history.push({role:'assistant',content:'post',contextUsage:{inputTokens:410000,prefixEstimate:600}});const x=await pre(a),y=await pre(b);assert.equal(x.shouldCompact,false);assert.ok(x.tokens<1000);assert.ok(y.tokens>15000);assert.equal(y.shouldCompact,true);
+ const a=opts(),b=opts(true);for(const o of [a,b])o.history.push({role:'assistant',content:'post',contextUsage:{inputTokens:410000,prefixEstimate:600}});const x=await pre(a),y=await pre(b);assert.equal(x.shouldCompact,false);assert.ok(x.tokens<1000);assert.ok(y.tokens>15000);assert.equal(y.shouldCompact,false);
 });
 test('first input anchors next turn, peak and last never added; switches invalidate old anchors',()=>{
  const h=opts().history;const u=normalizeContextUsage({inputTokens:2500,lastInputTokens:9000,peakInputTokens:9500,toolReplay:'summary'},prefix(h,h.length,'summary'));assert.equal(u.peakInputTokens,9500);assert.equal(u.lastInputTokens,9000);h.push({role:'assistant',content:'end',contextUsage:u});assert.equal(measure(h,'',opts().settings).total,2501);assert.ok(measure(h,'',opts(true).settings).total>15000);

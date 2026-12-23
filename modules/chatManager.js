@@ -6,15 +6,14 @@ import {
 } from './chat/singleChatRequestOrchestrator.js';
 import { equalHistoryJson } from './chat/historyJsonEquality.js';
 import { publishConversationSelection } from './ui-system/sources/conversation-current.js';
-import { createContextCompactionService, isCompactionEnabled, shouldCompactContext, contextExceedsCompactableBudget, estimateContextTokens, preflightContextSend, assertContextWithinLimit, providerUsageAnchor } from './chat/contextCompactionService.js';
-import { effectiveContextHistory, isContextCheckpoint, summarizeCompactionInput } from './chat/contextCompactionState.js';
+import { createContextCompactionService, providerUsageAnchor } from './chat/contextCompactionService.js';
+import { effectiveContextHistory, isContextCheckpoint } from './chat/contextCompactionState.js';
 import {
     ensureAttachmentClientEditUid,
     getAttachmentIdentityKey,
     reconcileAttachmentsOrder,
     seedAndReconcileMessageAttachments,
 } from './renderer/attachmentSortable.js';
-import { hasHostedFcActivity, planV2Compaction } from './chat/forgeCompaction/index.js';
 import {
     buildOutboundAnchors,
     createBrowserForgetStorage,
@@ -213,37 +212,20 @@ export const chatManager = (() => {
         return true;
     }
 
-    async function prepareStreamCompressionReady({ messageId, context, text, tool_calls, isActive = () => true }) {
+    async function prepareStreamCompressionReady({ messageId, context, isActive = () => true }) {
         const isStreamActive = () => !disposed && isActive()
             && streamProjection?.isMessageActive?.(messageId) !== false;
         if (!isStreamActive() || !context?.admissionToken
             || context.isGroupMessage || context.groupId || !context.agentId || !context.topicId
             || /^sidechat_[0-9]+_[0-9a-f]+$/.test(context.topicId)
             || typeof electronAPI.setToolLoopCompressionReady !== 'function') return;
-        let needed = false;
-        if (isCompactionEnabled(globalSettingsRef.get())) {
-            const selected = currentSelectedItemRef.get();
-            const visible = selected?.id === context.agentId && selected.type === 'agent'
-                && currentTopicIdRef.get() === context.topicId;
-            const config = visible ? (selected.config || selected) : await electronAPI.getAgentConfig(context.agentId);
-            if (!isStreamActive()) return;
-            const history = visible ? currentChatHistoryRef.get()
-                : await getHistory(context.agentId, 'agent', context.topicId);
-            if (!isStreamActive()) return;
-            const limit = Number(config?.contextTokenLimit);
-            if (Array.isArray(history) && Number.isFinite(limit) && limit > 0) {
-                const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
-                const rawTokens = estimateContextTokens([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', { forgeProjection: false });
-                needed = rawTokens >= limit
-                    && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit, { forgeProjection: false });
-            }
-        }
+        // 前端压缩已退役，流中压缩由后端 backendCompaction 负责。
         if (isStreamActive() && !streamCompactionRequests.has(messageId)) {
-            await electronAPI.setToolLoopCompressionReady(messageId, needed);
+            await electronAPI.setToolLoopCompressionReady(messageId, false);
         }
     }
 
-    async function checkStreamContextBudget({ messageId, context, text, tool_calls, cancelStream, isActive = () => true }) {
+    async function checkStreamContextBudget({ messageId, context, cancelStream, isActive = () => true }) {
         const isStreamActive = () => !disposed && isActive()
             && streamProjection?.isMessageActive?.(messageId) !== false;
         if (!isStreamActive() || context?.isGroupMessage || context?.groupId
@@ -253,42 +235,24 @@ export const chatManager = (() => {
         const canRelay = Boolean(context.admissionToken
             && typeof electronAPI.topicAdmissionRelay === 'function'
             && typeof electronAPI.topicAdmissionList === 'function');
-        const compressionEnabled = isCompactionEnabled(globalSettingsRef.get());
-        if (!canRelay && !compressionEnabled) return;
+        if (!canRelay) return;
         const boundaryCheck = { cancelled: false };
         streamBoundaryChecks.set(messageId, boundaryCheck);
         try {
             const scope = { itemId: context.agentId, itemType: 'agent', topicId: context.topicId };
             let hasPending = false;
-            if (canRelay) {
-                const receipt = await electronAPI.topicAdmissionList(scope);
-                if (boundaryCheck.cancelled || !isStreamActive()) return;
-                if (!receipt?.success || !Array.isArray(receipt.entries)) {
-                    throw new Error(receipt?.error || '无法核对工具返回处暂挂消息');
-                }
-                const entries = receipt.entries.filter(entry => entry.scope?.itemType === 'agent'
-                    && entry.scope.itemId === scope.itemId && entry.scope.topicId === scope.topicId);
-                hasPending = !entries.some(entry => ['recovered', 'failed', 'uncertain'].includes(entry.state))
-                    && entries.some(entry => entry.state === 'queued' && !entry.kind && !entry.committed);
+            const receipt = await electronAPI.topicAdmissionList(scope);
+            if (boundaryCheck.cancelled || !isStreamActive()) return;
+            if (!receipt?.success || !Array.isArray(receipt.entries)) {
+                throw new Error(receipt?.error || '无法核对工具返回处暂挂消息');
             }
-            let needsCompression = false;
-            if (compressionEnabled) {
-                const selected = currentSelectedItemRef.get();
-                const visible = selected?.id === scope.itemId && selected.type === 'agent'
-                    && currentTopicIdRef.get() === scope.topicId;
-                const config = visible ? (selected.config || selected) : await electronAPI.getAgentConfig(scope.itemId);
-                if (boundaryCheck.cancelled || !isStreamActive()) return;
-                const history = visible ? currentChatHistoryRef.get() : await getHistory(scope.itemId, 'agent', scope.topicId);
-                if (boundaryCheck.cancelled || !isStreamActive()) return;
-                if (Array.isArray(history)) {
-                    const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
-                    const limit = Number(config?.contextTokenLimit);
-                    needsCompression = Number.isFinite(limit) && limit > 0
-                        && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit, { forgeProjection: false });
-                }
-            }
+            const entries = receipt.entries.filter(entry => entry.scope?.itemType === 'agent'
+                && entry.scope.itemId === scope.itemId && entry.scope.topicId === scope.topicId);
+            hasPending = !entries.some(entry => ['recovered', 'failed', 'uncertain'].includes(entry.state))
+                && entries.some(entry => entry.state === 'queued' && !entry.kind && !entry.committed);
+            const needsCompression = false;
             if (!isStreamActive() || boundaryCheck.cancelled || streamCompactionRequests.has(messageId)
-                || (!hasPending && !needsCompression)) return;
+                || !hasPending) return;
             // The adapter installs the durable handover before exposing this capability.
             const relay = canRelay && typeof finishStreamAdmissionRelay === 'function';
             streamCompactionRequests.set(messageId, {
@@ -458,93 +422,13 @@ export const chatManager = (() => {
         }
     }
 
-    async function prepareFlowlockContext({ agentId, topicId, history, agentConfig, prompt = '' }) {
-        const scope = { itemId: agentId, itemType: 'agent', topicId };
-        if (isContextCompacting(scope)) throw new Error('上下文正在压缩，心流心跳已挂起');
-        const settings = globalSettingsRef.get();
-        if (isCompactionEnabled(settings)) {
-            const budgetTriggered = shouldCompactContext(history, agentConfig, prompt, { flowlock: true, settings });
-            const v2Plan = planV2Compaction(history, {
-                settings,
-                flowlock: true,
-                limit: Number(agentConfig?.contextTokenLimit) > 0 ? Number(agentConfig.contextTokenLimit) : 1_000_000,
-                noGainMemory: contextCompactionService?.noGainMemory,
-            });
-            if (v2Plan.action === 'compact' || budgetTriggered) {
-                const activeTrigger = v2Plan.action === 'compact' ? v2Plan.trigger : 'budget-auto';
-                try {
-                    const result = await contextCompactionService.compact({
-                        scope,
-                        history,
-                        settings,
-                        agentConfig,
-                        flowlock: true,
-                        trigger: activeTrigger,
-                        allowSkip: !budgetTriggered,
-                        resumeOnFailure: true,
-                        onCommitted: async () => {
-                            const item = currentSelectedItemRef.get();
-                            if (item?.id === agentId && item.type === 'agent' && currentTopicIdRef.get() === topicId) {
-                                await syncHistoryFromFile(agentId, 'agent', topicId);
-                            }
-                        },
-                    });
-                    const nextHistory = result?.history || history;
-                    assertContextWithinLimit(nextHistory, agentConfig, prompt, settings);
-                    return effectiveContextHistory(nextHistory);
-                } catch (error) {
-                    if (activeTrigger === 'flowlock-compact' && !budgetTriggered) {
-                        console.warn('[Flowlock] 阶段主动压缩失败，保留原历史继续心跳:', error);
-                    } else {
-                        // Only fail hard if the uncompacted context already exceeds the model's hard limit.
-                        assertContextWithinLimit(history, agentConfig, prompt, settings);
-                        console.warn('[Flowlock] 自动上下文压缩失败，仍在硬上限内，已降级保留原历史继续心跳:', error);
-                    }
-                }
-            }
-            assertContextWithinLimit(history, agentConfig, prompt, settings);
-        }
+    async function prepareFlowlockContext({ history } = {}) {
+        // 前端压缩已退役，不再本地生成快照或提前拦截；由后端 backendCompaction 接管。
         return effectiveContextHistory(history);
     }
 
-    async function maybeCompactIdleForgeStage({ agentId, topicId } = {}) {
-        const selected = currentSelectedItemRef?.get?.();
-        const targetAgentId = agentId || (selected?.type === 'agent' ? selected.id : '');
-        const targetTopicId = topicId || currentTopicIdRef?.get?.();
-        if (disposed || !targetAgentId || !targetTopicId) return { skipped: true, reason: 'no-target' };
-        if (/^sidechat_[0-9]+_[0-9a-f]+$/.test(targetTopicId)) return { skipped: true, reason: 'sidechat' };
-        if (compactionFlowlock?.isAgentLocked?.(targetAgentId)) return { skipped: true, reason: 'flowlock-owned' };
-        const settings = globalSettingsRef?.get?.() || {};
-        if (!isCompactionEnabled(settings)) {
-            return { skipped: true, reason: 'disabled' };
-        }
-        const scope = { itemId: targetAgentId, itemType: 'agent', topicId: targetTopicId };
-        if (isContextCompacting(scope)) return { skipped: true, reason: 'busy' };
-        const agentConfig = await electronAPI.getAgentConfig(targetAgentId);
-        const history = await getHistory(targetAgentId, 'agent', targetTopicId);
-        if (!Array.isArray(history) || !history.length) return { skipped: true, reason: 'empty' };
-        const limit = Number(agentConfig?.contextTokenLimit) > 0 ? Number(agentConfig.contextTokenLimit) : 1_000_000;
-        const plan = planV2Compaction(history, {
-            settings,
-            trigger: 'idle-todo-done',
-            limit,
-            noGainMemory: contextCompactionService?.noGainMemory,
-        });
-        if (plan.action !== 'compact') return { skipped: true, reason: plan.reason };
-        return contextCompactionService.compact({
-            scope,
-            history,
-            settings,
-            agentConfig,
-            trigger: 'idle-todo-done',
-            allowSkip: true,
-            onCommitted: async () => {
-                const current = currentSelectedItemRef?.get?.();
-                if (current?.id === targetAgentId && current.type === 'agent' && currentTopicIdRef?.get?.() === targetTopicId) {
-                    await syncHistoryFromFile(targetAgentId, 'agent', targetTopicId);
-                }
-            },
-        });
+    async function maybeCompactIdleForgeStage() {
+        return { skipped: true, reason: 'frontend-compaction-retired' };
     }
 
     function currentCompactionScope() {
@@ -602,60 +486,8 @@ export const chatManager = (() => {
         return '';
     }
 
-    async function compactContext(options = {}) {
-        const scope = options.scope || currentCompactionScope();
-        const blocked = getContextCompactionBlockReason(scope, options);
-        if (blocked) throw new Error(blocked);
-        const historyRef = options.historyRef || currentChatHistoryRef;
-        const selectedRef = options.selectedRef || currentSelectedItemRef;
-        const topicRef = options.topicRef || currentTopicIdRef;
-        const target = options.renderTarget || messageRenderer;
-        const isCurrent = () => selectedRef.get()?.id === scope.itemId
-            && selectedRef.get()?.type === scope.itemType && topicRef.get() === scope.topicId;
-        if (!isCurrent()) throw new Error('当前话题已切换，请重新选择压缩楼层');
-        const resolvedAgentConfig = options.agentConfig || selectedRef.get()?.config || selectedRef.get() || null;
-        let result;
-        try {
-            result = await contextCompactionService.compact({
-                scope,
-                history: historyRef.get(),
-                settings: globalSettingsRef.get(),
-                agentConfig: resolvedAgentConfig,
-                trigger: options.trigger || '',
-                ...(options.tier ? { tier: options.tier } : {}),
-                allowSkip: options.allowSkip === true,
-                throughMessageId: options.throughMessageId ?? null,
-                resumeOnFailure: true,
-                onCommitted: async (history, message) => {
-                    if (!isCurrent()) return;
-                    historyRef.set([...history]);
-                    const node = await target?.renderMessage?.(message, options.throughMessageId != null);
-                    if (isCurrent()) {
-                        orderRenderedHistory(node?.parentNode || elements.chatMessagesDiv, history);
-                        const fidelity = message?.contextCompaction?.fidelity;
-                        const continuity = message?.contextCompaction?.continuity;
-                        const missing = Number.isFinite(fidelity?.total) ? fidelity.total - fidelity.preserved : 0;
-                        const openDropped = Boolean(continuity?.applicable && continuity.windows > 0 && continuity.openIssuesDropped);
-                        if (missing > 0 || openDropped) {
-                            const detail = [
-                                missing > 0 ? `快照缺失 ${missing} 个历史标识符` : null,
-                                openDropped ? `旧快照 ${continuity.windows} 个未决项未再出现` : null,
-                            ].filter(Boolean).join('；');
-                            uiHelper?.showToastNotification?.(`上下文压缩完成，${detail}，展开压缩卡片查看明细`, 'warning');
-                        } else {
-                            uiHelper?.showToastNotification?.('上下文压缩完成', 'success');
-                        }
-                    }
-                },
-            });
-        } catch (error) {
-            if (isCurrent() && options.suppressErrorToast !== true) {
-                uiHelper?.showToastNotification?.(`上下文压缩失败：${error?.message || error}`, 'error');
-            }
-            throw error;
-        }
-        // 手动压缩只提交快照；发送前压缩由原发送流程继续。
-        return result;
+    async function compactContext() {
+        return { skipped: true, reason: 'frontend-compaction-retired' };
     }
 
     function requireHistoryRepository() {
@@ -2604,12 +2436,6 @@ export const chatManager = (() => {
         } finally {
             inFlightTopicSummaries.delete(summaryKey);
         }
-        void maybeCompactIdleForgeStage({
-            agentId: currentSelectedItem.id,
-            topicId: currentTopicId,
-        }).catch(error => {
-            console.warn('[ContextCompaction] Idle T1 stage fold skipped/failed:', error?.message || error);
-        });
     }
 
     function createRequestTextOptions(agentConfig, history, currentUserMessageId) {
@@ -2797,53 +2623,7 @@ export const chatManager = (() => {
         const getExtraContextHistory = () => typeof request?.conversation?.getContextHistory === 'function'
             ? (request.conversation.getContextHistory() || [])
             : (Array.isArray(request?.contextHistory) ? request.contextHistory : []);
-        if (!existingCheckpoint && isCompactionEnabled(globalSettings)) {
-            const preflight = afterCompaction => preflightContextSend({
-                electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction,
-                settings: globalSettings,
-                history: sendHistoryRef.get(), pendingMessage: userMessage,
-                extraContextHistory: getExtraContextHistory(),
-            });
-            try {
-                const { shouldCompact } = await preflight(false);
-                if (!isSendContextCurrent() || request?.signal?.aborted) return;
-                if (shouldCompact) {
-                    const preview = summarizeCompactionInput(sendHistoryRef.get());
-                    const previewDetail = `${preview.sourceCount} 条历史 · ${preview.anchors} 个标识符锚点`
-                        + (preview.openWindows ? ` · ${preview.openWindows} 个未决窗口` : '');
-                    uiHelper.showToastNotification(`上下文接近容量，自动压缩中：${previewDetail}`, 'warning');
-                    try {
-                        await compactContext({
-                            scope: { itemId: sendContext.agentId, itemType: sendContext.itemType, topicId: sendContext.topicId },
-                            historyRef: sendHistoryRef, selectedRef: sendSelectedItemRef, topicRef: sendTopicIdRef,
-                            renderTarget, allowPendingSend: true,
-                            agentConfig,
-                            trigger: hasHostedFcActivity(sendHistoryRef.get()) ? 'budget-auto' : '',
-                            allowSkip: true,
-                            suppressErrorToast: true,
-                        });
-                    } catch (error) {
-                        // P0 fallback: compaction failure must never block sending while the request
-                        // is still within the model's hard limit (or can be slimmed server-side).
-                        console.warn('[ChatManager] 自动压缩失败，已降级尝试直接发送:', error);
-                        if (isSendContextCurrent()) {
-                            uiHelper.showToastNotification(
-                                `自动压缩暂时不可用（${error?.message || error}），已降级尝试直接发送；如持续失败可检查压缩模型或临时关闭自动压缩`,
-                                'warning'
-                            );
-                        }
-                    }
-                    if (!isSendContextCurrent() || request?.signal?.aborted) return;
-                    await preflight(true);
-                    if (!isSendContextCurrent() || request?.signal?.aborted) return;
-                }
-            } catch (error) {
-                if (!isSendContextCurrent() || request?.signal?.aborted) return;
-                uiHelper.showToastNotification(`发送失败，草稿已保留：${error.message}`, 'error');
-                if (request?.propagateError) throw error;
-                return;
-            }
-        }
+        // 前端压缩已退役：不再执行本地预检拒绝或自动压缩，交由后端 backendCompaction 统一处理。
         const clearTopicUnreadOnUserSend = async (targetAgentId, targetTopicId) => {
             if (!targetAgentId || !targetTopicId || String(targetTopicId).startsWith('sidechat_')) return;
             let clearedOnDisk = false;

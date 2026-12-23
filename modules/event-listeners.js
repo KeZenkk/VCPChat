@@ -6,7 +6,6 @@ import { handleSaveGlobalSettings } from './global-settings-manager.js';
 import { syncDependentRows } from './ui-system/settings/dependent-rows.js';
 import { assembleRequestMessages } from './chat/chatContextPipeline.js';
 import { formatTopicRef, isClientContextContinuityEnabled } from './chat/contextContinuityClient.js';
-import { isCompactionEnabled, shouldCompactContext, assertContextWithinLimit } from './chat/contextCompactionService.js';
 import { installAppFeatures } from './renderer/appFeatures.js';
 import './shared/oversize-file-modal.js';
 import './shared/source-link-helper.js';
@@ -214,27 +213,6 @@ export function setupEventListeners(deps) {
         } else {
             // 有AI消息时，使用续写逻辑：优先使用附加提示词，否则使用默认续写提示词
             temporaryPrompt = additionalPrompt || globalSettings.continueWritingPrompt || '[系统提示:] 请继续。若当前已无值得继续推进的任务或话题，请输出 [[Flowlock::Stop]] 关闭心流锁心跳。';
-        }
-
-        if (isCompactionEnabled(globalSettings)
-            && shouldCompactContext(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings)) {
-            try {
-                await chatManager.compactContext();
-                if (refs.currentSelectedItem.get()?.id !== currentSelectedItem.id
-                    || refs.currentTopicId.get() !== currentTopicId) return;
-                currentChatHistory = refs.currentChatHistory.get();
-            } catch (error) {
-                uiHelperFunctions.showToastNotification(`自动压缩失败，已取消续写：${error.message}`, 'error');
-                return;
-            }
-        }
-        if (isCompactionEnabled(globalSettings)) {
-            try {
-                assertContextWithinLimit(currentChatHistory, currentSelectedItem.config || currentSelectedItem, temporaryPrompt, globalSettings);
-            } catch (error) {
-                uiHelperFunctions.showToastNotification(`续写未发送：${error.message}`, 'error');
-                return;
-            }
         }
 
         const thinkingMessageId = `regen_${Date.now()}`;
