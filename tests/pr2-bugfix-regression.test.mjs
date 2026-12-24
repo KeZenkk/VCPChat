@@ -76,9 +76,13 @@ test('hostedToolHistory: 拒绝 tool_calls 重复 ID 与冗余 tool_results，�
     assert.equal(projectedValid.find(m => m.tool_calls)?.reasoning_content, 'sig-ok');
 });
 
-test('chatHandlers: 流式 usage 锚点显式忽略 estimated=true 的估算块', () => {
-    const src = fs.readFileSync('modules/ipc/chatHandlers.js', 'utf8');
-    assert.match(src, /parsedChunk\?\.usage\?\.estimated\s*===\s*true\s*\?\s*null\s*:\s*normalizeUsage\(parsedChunk\?\.usage\)/);
+test('trackReplayUsage: 估算块不能建立或覆盖实报锚点', async () => {
+    const { default: tracker } = await import('../modules/modelTrajectory.js');
+    const estimate = { estimated: true, prompt_tokens: 99999 };
+    assert.equal(tracker.trackReplayUsage(null, estimate, true, false), null);
+    const first = tracker.trackReplayUsage(null, { prompt_tokens: 1200 }, true, false);
+    assert.equal(first.inputTokens, 1200);
+    assert.equal(tracker.trackReplayUsage(first, estimate, true, false), first);
 });
 
 test('续写(event-listeners.js) 与 心流心跳(flowlock-integration.js) 均已接入 CCE v2 信封与提交/回滚闭环', () => {

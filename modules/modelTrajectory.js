@@ -204,9 +204,12 @@ function trackReplayUsage(first, raw, hosted, inject) {
     const sample = normalizeUsage(raw);
     if (!(sample?.inputTokens > 0)) return first;
     if (!first) return hosted ? { ...sample, toolReplay: inject === false ? 'summary' : 'full' } : sample;
+    // Each later hop replaces (rather than inherits) the previous cache observation.
+    const { lastCachedInputTokens: _previousCache, ...anchor } = first;
     return {
-        ...first,
+        ...anchor,
         lastInputTokens: sample.inputTokens,
+        ...(sample.cachedInputTokens !== undefined ? { lastCachedInputTokens: sample.cachedInputTokens } : {}),
         peakInputTokens: Math.max(first.peakInputTokens ?? first.inputTokens, sample.inputTokens),
     };
 }
@@ -217,14 +220,16 @@ function normalizeUsage(raw) {
     const output = finiteOrUndefined(raw.completion_tokens ?? raw.output_tokens);
     const total = finiteOrUndefined(raw.total_tokens);
     if ([input, output, total].every(value => value === undefined)) return null;
-    const cached = finiteOrUndefined(raw.prompt_tokens_details?.cached_tokens ?? raw.input_tokens_details?.cached_tokens
-        ?? raw.cache_read_input_tokens ?? raw.prompt_cache_hit_tokens);
+    const reportedCache = raw.prompt_tokens_details?.cached_tokens ?? raw.input_tokens_details?.cached_tokens
+        ?? raw.cache_read_input_tokens ?? raw.prompt_cache_hit_tokens;
+    const cached = typeof reportedCache === 'string' && /^\d+$/.test(reportedCache.trim())
+        ? Number(reportedCache) : reportedCache;
     const reasoning = finiteOrUndefined(raw.completion_tokens_details?.reasoning_tokens ?? raw.output_tokens_details?.reasoning_tokens);
     return {
         inputTokens: input,
         outputTokens: output,
         totalTokens: total ?? (input ?? 0) + (output ?? 0),
-        ...(cached ? { cachedInputTokens: cached } : {}),
+        ...(Number.isSafeInteger(cached) && cached >= 0 ? { cachedInputTokens: cached } : {}),
         ...(reasoning ? { reasoningTokens: reasoning } : {})
     };
 }
@@ -242,13 +247,13 @@ function addUsage(a, b) {
     const outputTokens = sumOptionalCount(a.outputTokens, b.outputTokens);
     const totalTokens = (a.totalTokens ?? (a.inputTokens ?? 0) + (a.outputTokens ?? 0))
         + (b.totalTokens ?? (b.inputTokens ?? 0) + (b.outputTokens ?? 0));
-    const cachedInputTokens = sumPositiveCount(a.cachedInputTokens, b.cachedInputTokens);
+    const cachedInputTokens = sumOptionalCount(a.cachedInputTokens, b.cachedInputTokens);
     const reasoningTokens = sumPositiveCount(a.reasoningTokens, b.reasoningTokens);
     return {
         inputTokens,
         outputTokens,
         totalTokens,
-        ...(cachedInputTokens ? { cachedInputTokens } : {}),
+        ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
         ...(reasoningTokens ? { reasoningTokens } : {})
     };
 }
@@ -259,7 +264,8 @@ function mergeRoundUsage(prev, next) {
     const nextInputOmitted = (next.inputTokens === undefined || next.inputTokens === 0) && prev.inputTokens > 0;
     const inputTokens = nextInputOmitted ? prev.inputTokens : (next.inputTokens ?? prev.inputTokens);
     const outputTokens = next.outputTokens ?? prev.outputTokens;
-    const cachedInputTokens = next.cachedInputTokens ?? prev.cachedInputTokens;
+    const cachedInputTokens = nextInputOmitted && next.cachedInputTokens === 0
+        ? prev.cachedInputTokens : (next.cachedInputTokens ?? prev.cachedInputTokens);
     const reasoningTokens = next.reasoningTokens ?? prev.reasoningTokens;
     const recomputedTotal = (inputTokens ?? 0) + (outputTokens ?? 0);
     const totalTokens = nextInputOmitted
@@ -269,7 +275,7 @@ function mergeRoundUsage(prev, next) {
         inputTokens,
         outputTokens,
         totalTokens,
-        ...(cachedInputTokens ? { cachedInputTokens } : {}),
+        ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
         ...(reasoningTokens ? { reasoningTokens } : {})
     };
 }

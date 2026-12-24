@@ -58,3 +58,20 @@ test('mixed silent native FC stays sealed without a visible receipt; summary doe
  assert.deepEqual(on.filter(x=>x.role==='tool').map(x=>x.tool_call_id),['a','b']);
  assert.ok(!JSON.stringify(expand(silent,{onSealedCalls:()=>{}})).includes('raw-probe'));
 });
+
+test('preserve the first reported cache count including zero; never infer the final count from a middle hop', () => {
+    const run = (...values) => normalizeContextUsage(values.reduce((first, cached_tokens, i) =>
+        usageTracker.trackReplayUsage(first, {
+            prompt_tokens: 12000 + 500 * i, prompt_tokens_details: { cached_tokens },
+        }, true, false), null));
+    const cold = run(0, 6400, 11997);
+    assert.equal(cold.cachedInputTokens, 0);
+    assert.equal(cold.lastCachedInputTokens, 11997);
+    assert.equal(cold.inputTokens, 12000);
+    assert.equal(run(6400, 0).lastCachedInputTokens, 0);
+    assert.equal(run(6400, 4000, null).lastCachedInputTokens, undefined);
+    assert.equal(run('6400').cachedInputTokens, 6400);
+    for (const invalid of [undefined, null, false, '', -1, 0.5]) {
+        assert.equal(run(invalid).cachedInputTokens, undefined);
+    }
+});

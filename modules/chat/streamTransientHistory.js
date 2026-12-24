@@ -13,9 +13,13 @@ export function normalizeContextUsage(usage, prefixEstimate) {
     if (inputTokens === undefined || inputTokens === 0) return undefined;
     const outputTokens = tokenCount(usage.outputTokens ?? usage.completion_tokens);
     const prefix = tokenCount(prefixEstimate);
+    const cached = tokenCount(usage.cachedInputTokens);
+    const lastCached = tokenCount(usage.lastCachedInputTokens);
     return {
         inputTokens,
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+        ...(tokenCount(usage.lastInputTokens) > 0 && lastCached !== undefined ? { lastCachedInputTokens: lastCached } : {}),
         ...(prefix !== undefined ? { prefixEstimate: prefix } : {}),
         ...(['full','summary'].includes(usage.toolReplay) ? { toolReplay: usage.toolReplay } : {}),
         ...(tokenCount(usage.lastInputTokens) > 0 ? { lastInputTokens: tokenCount(usage.lastInputTokens) } : {}),

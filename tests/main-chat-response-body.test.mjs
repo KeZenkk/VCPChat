@@ -35,6 +35,8 @@ function route(fetchResponse, { settings = null, abortSignal = AbortSignal, admi
         ['../chat/sleepStreamRequests', require('../modules/chat/sleepStreamRequests.js')],
         ['../chat/hostedNativeFc', require('../modules/chat/hostedNativeFc.js')],
         ['../services/topicMarkerStore', require('../modules/services/topicMarkerStore.js')],
+        ['../shared/topicUnread', require('../modules/shared/topicUnread.js')],
+        ['../shared/topicTitleInput', require('../modules/shared/topicTitleInput.js')],
         // 真实的心情模块：没有配置时 observe 是空操作
         ['../agentMood', require('../modules/agentMood.js')],
         ['../services/attachmentDialogState', {}], ['../../Groupmodules/topicTitleManager', {}],
@@ -488,14 +490,18 @@ test('the stream end event carries the first upstream usage of a tool loop', asy
     const f = route(async () => ({ ok: true, body }), { settings: { vcpServerUrl: 'http://controlled.invalid/v1/chat/completions' } });
     try {
         controller.enqueue(encode('data: {"choices":[{"delta":{"content":"a"}}]}\n\n'));
-        controller.enqueue(encode('data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":5}}\n\n'));
+        controller.enqueue(encode('data: {"choices":[],"usage":{"estimated":true,"prompt_tokens":99999}}\n\n'));
+        controller.enqueue(encode('data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0}}}\n\n'));
         controller.enqueue(encode('data: {"choices":[{"delta":{"content":"b"}}]}\n\n'));
-        controller.enqueue(encode('data: {"choices":[],"usage":{"prompt_tokens":4000,"completion_tokens":7}}\n\n'));
+        controller.enqueue(encode('data: {"choices":[],"usage":{"prompt_tokens":4000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":997}}}\n\n'));
         controller.enqueue(encode('data: [DONE]\n\n'));
         await f.start();
         await waitFor(() => f.sent.some(item => item.event.type === 'end'));
         const end = f.sent.find(item => item.event.type === 'end').event;
         assert.equal(end.usage.inputTokens, 1000);
         assert.equal(end.usage.outputTokens, 5);
+        assert.equal(end.usage.cachedInputTokens, 0);
+        assert.equal(end.usage.lastInputTokens, 4000);
+        assert.equal(end.usage.lastCachedInputTokens, 997);
     } finally { f.close(); if (!body.locked) await body.cancel().catch(() => {}); }
 });
